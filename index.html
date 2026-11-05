@@ -9,6 +9,9 @@
   </head>
   <body>
     <div id="app"></div>
+    <!-- Outside #app: a repaint of the page must not take an open dialog with
+         it, since a question may be waiting on the author across repaints. -->
+    <div id="modal-root"></div>
     <script type="module" src="./src/main.ts"></script>
   </body>
 </html>

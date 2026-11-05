@@ -1,7 +1,6 @@
 package desk
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -139,45 +138,35 @@ func (d *doc) load() {
 	}
 }
 
-// needsMigration reports whether this repository still has the older layout: a
-// document an author wrote by hand, with no source file and no record beside
-// it. The app adopts such a file as a source on open; that is the moment its
-// role changes from something the author edits to something the app generates,
-// and the author should decide where it lives.
-//
-// The source is checked on disk rather than through ReadRaw, which seeds a
-// source from the document: asking the question must not answer it.
+// needsMigration reports whether a repository has never settled where its
+// document lives. Every repository that has a compiled document one day had it
+// written by hand; the app started managing it and, until now, said nothing
+// about the file changing under its author. A recorded location is what makes
+// the question answered, so repositories adopted before the question existed
+// are still asked, once.
 func (d *doc) needsMigration() bool {
 	if d.store.ManifestPath == "" || d.info.Kind != "project" {
 		return false
 	}
-	if _, err := os.Stat(d.store.RawPath); err == nil {
+	if d.store.Location != "" {
 		return false
 	}
-	if _, ok, _ := d.store.ReadManifest(); ok {
-		return false
-	}
-	text, exists, err := d.store.ReadSource()
-	return err == nil && exists && strings.TrimSpace(text) != ""
+	return d.store.DocumentExists()
 }
 
-// Migrate moves the document to the place the author chose and archives the
-// file they wrote, so a repository without version control can still get its
-// old text back. "root" keeps the document where the format puts it; "nested"
-// moves it under .agents, beside the source. Choosing nested deletes the root
-// file, which is the point of choosing it, so the archive is written first.
+// Migrate moves the document to the place the author chose. "root" keeps the
+// document where the format puts it; "nested" moves it under .agents, beside
+// the source. Choosing nested deletes the root file, which is the point of
+// choosing it, so the file is archived on this machine first: the repository
+// may not be under version control at all.
 func (d *doc) Migrate(location string) {
 	if d.store.ManifestPath == "" || d.info.Kind != "project" {
 		return
 	}
-	text := d.raw
-	if strings.TrimSpace(text) == "" {
-		if kept, exists, err := d.store.ReadSource(); err == nil && exists {
-			text = kept
-		}
-	}
-
-	if archived, err := d.store.Archive(text); err != nil {
+	// The compiled document is what moves and what disappears, and on a first
+	// adoption it still holds the author's own words, so it is the copy worth
+	// keeping. Their text is also in the source file, which stays put.
+	if archived, err := d.store.Archive(d.disk); err != nil {
 		d.setMessage("存档失败，未迁移："+err.Error(), "error")
 		return
 	} else if archived != "" {
@@ -193,11 +182,16 @@ func (d *doc) Migrate(location string) {
 		return
 	}
 	d.store.Duplicate = ""
-	if err := d.store.WriteRaw(text); err != nil {
-		d.setMessage("写入原文失败："+err.Error(), "error")
-		return
+	if strings.TrimSpace(d.raw) == "" {
+		// Nothing was adopted as a source yet, so the document the author
+		// wrote becomes one now.
+		if err := d.store.WriteRaw(d.disk); err != nil {
+			d.setMessage("写入原文失败："+err.Error(), "error")
+			return
+		}
+		d.raw = d.disk
 	}
-	d.rawHash = prompt.Hash(text)
+	d.rawHash = prompt.Hash(d.raw)
 
 	// The document is written again where it now lives, and the record carries
 	// the choice so every clone edits the same file. What the move left behind

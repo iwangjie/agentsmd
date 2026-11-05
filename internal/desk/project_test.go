@@ -713,6 +713,25 @@ func TestHandWrittenDocumentAsksWhereItLives(t *testing.T) {
 	}
 }
 
+// A repository the app adopted before the question existed already has a
+// source and a record, so nothing on disk looks like a first open. It still
+// never decided where its document lives, and it is still owed the question.
+func TestAdoptedRepositoryIsStillAsked(t *testing.T) {
+	root := newProject(t)
+	configs := filepath.Join(root, filepath.FromSlash(store.ProjectConfigDir))
+	write(t, filepath.Join(root, "AGENTS.md"), "## 规则\n- 手写的。\n")
+	write(t, filepath.Join(configs, "source.md"), "## 规则\n- 手写的。\n")
+	write(t, filepath.Join(configs, "state.json"), `{"version":1,"options":{},"sections":[]}`)
+
+	s := newService(t, "")
+	if !s.OpenPath(root).Migrating {
+		t.Fatal("an adopted repository was never asked where its document lives")
+	}
+	if s.Migrate(store.DocumentRoot).Migrating {
+		t.Fatal("the question survived being answered")
+	}
+}
+
 // Choosing the nested place moves the document, removes the root file, and
 // keeps the author's own words in an archive on this machine first: the
 // repository in front of us may not be under version control at all.
@@ -740,7 +759,8 @@ func TestMigrateNestedMovesAndArchives(t *testing.T) {
 		t.Fatal("the app reported its own move as an outside edit")
 	}
 
-	// The old text is recoverable from this machine's backups.
+	// The compiled file is the one the move replaces, so it is what the archive
+	// holds: on a first adoption that is still the author's own text.
 	s.mu.Lock()
 	backupDir := filepath.Join(s.active.store.StateDir, "backups")
 	s.mu.Unlock()
@@ -756,7 +776,7 @@ func TestMigrateNestedMovesAndArchives(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatal("the hand-written text is not in the archive")
+		t.Fatal("the replaced document is not in the archive")
 	}
 
 	// The choice travels with the repository, so every clone edits this file.

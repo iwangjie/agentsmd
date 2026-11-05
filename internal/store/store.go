@@ -40,8 +40,9 @@ type Store struct {
 	// instructions, such as a root AGENTS.md left beside a newer
 	// .agents/AGENTS.md. It is reported, never written.
 	Duplicate string
-	// Location is where a project keeps its document: DocumentRoot or
-	// DocumentNested. It is empty for the global document.
+	// Location is the document place a repository recorded for itself:
+	// DocumentRoot or DocumentNested. It is empty when the repository never
+	// chose, and for the global document, which has only one place.
 	Location string
 
 	lockPath string
@@ -134,6 +135,25 @@ func ProjectDoc(root string, recorded string) (path, duplicate string) {
 	}
 }
 
+// DocumentExists reports whether either place a repository may keep its
+// document already holds one. A repository with no document at all is new, and
+// has nothing to decide about.
+func (s *Store) DocumentExists() bool {
+	if s.ManifestPath == "" {
+		return true
+	}
+	root := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(s.RawPath))))
+	for _, path := range []string{
+		filepath.Join(root, "AGENTS.md"),
+		filepath.Join(root, ".agents", "AGENTS.md"),
+	} {
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
 // modTime reports when a file was last written, and whether it is a file at
 // all.
 func modTime(path string) (time.Time, bool) {
@@ -149,17 +169,14 @@ func modTime(path string) (time.Time, bool) {
 func NewProject(root, stateDir string) (*Store, error) {
 	dir := filepath.Join(root, filepath.FromSlash(ProjectConfigDir))
 	manifestPath := filepath.Join(dir, "state.json")
-	path, duplicate := ProjectDoc(root, recordedLocation(manifestPath))
-	location := DocumentRoot
-	if path == filepath.Join(root, ".agents", "AGENTS.md") {
-		location = DocumentNested
-	}
+	recorded := recordedLocation(manifestPath)
+	path, duplicate := ProjectDoc(root, recorded)
 	return makeStore(&Store{
 		Path:         path,
 		RawPath:      filepath.Join(dir, "source.md"),
 		ManifestPath: manifestPath,
 		Duplicate:    duplicate,
-		Location:     location,
+		Location:     recorded,
 		StateDir:     stateDir,
 	})
 }

@@ -37,6 +37,9 @@ interface UiState {
   scopeMenu: boolean;
   compiling: boolean;
   compileTimer: number | null;
+  /** The repository whose migration was already put in front of the author, so
+   * a repaint does not reopen it and the author can dismiss it. */
+  askedMigration: string;
 }
 
 const state: UiState = {
@@ -51,6 +54,7 @@ const state: UiState = {
   scopeMenu: false,
   compiling: false,
   compileTimer: null,
+  askedMigration: "",
 };
 
 /** leftPane is the whole source file, always editable: a module is a span in
@@ -223,6 +227,8 @@ function shell(snap: Snapshot): void {
       </aside>
 
       <main class="stage">
+        ${banner(snap)}
+
         <div class="split ${state.pane === "raw" ? "focus-raw" : state.pane === "final" ? "focus-final" : ""}">
           <section class="panel raw-panel" id="raw-panel">
             ${leftPane(snap)}
@@ -232,14 +238,11 @@ function shell(snap: Snapshot): void {
             ${finalPane(snap)}
           </section>
         </div>
-
-        ${banner(snap)}
       </main>
     </div>
 
     ${statusbar(snap)}
-  </div>
-  <div id="modal-root"></div>`;
+  </div>`;
 
   // The status bar belongs to the app grid's last row. It is moved into place
   // by hand because a trailing block element in the template would otherwise
@@ -266,7 +269,9 @@ function refresh(snap: Snapshot): void {
   const nextBanner = banner(snap);
   if (stage) {
     if (oldBanner) oldBanner.remove();
-    if (nextBanner) stage.insertAdjacentHTML("beforeend", nextBanner);
+    // The banner sits above the panes, where a decision waiting on the author
+    // is in view without looking for it.
+    if (nextBanner) stage.insertAdjacentHTML("afterbegin", nextBanner);
   }
 
   const statusEl = document.getElementById("statusbar");
@@ -421,7 +426,7 @@ function banner(snap: Snapshot): string {
     )}</code> 会被 agent 一并读到。删掉用不上的那一份。<button class="linkish" id="reveal-duplicate">在访达中显示</button></span></div>`;
   }
   if (snap.migrating) {
-    return `<div class="banner warn">${icons.alert}<span>这个仓库的 AGENTS.md 原来是你手写的，现在由应用生成。成品和原文放在哪，需要你定一次。<button class="linkish" id="choose-migration">选定位置</button></span></div>`;
+    return `<div class="banner action">${icons.alert}<span><b>这份 AGENTS.md 现在由应用生成。</b>成品和你的原文分别放哪，需要你定一次。</span><button class="btn primary small" id="choose-migration">选定位置</button></div>`;
   }
   if (snap.foreign) {
     return `<div class="banner warn">${icons.alert}<span>${esc(
@@ -528,6 +533,18 @@ function render(): void {
     revealPick();
   }
   requestAnimationFrame(placeBand);
+  askMigration(snap);
+}
+
+/** askMigration puts the question in front of the author the first time a
+ * repository needs it. The banner alone is easy to scroll past, and this is a
+ * decision about where files live; it is asked once per repository, so
+ * dismissing it leaves the banner and nothing reopens. */
+function askMigration(snap: Snapshot): void {
+  if (!snap.migrating || state.askedMigration === snap.scope.id) return;
+  if (document.querySelector(".modal-backdrop")) return;
+  state.askedMigration = snap.scope.id;
+  showMigration();
 }
 
 /** revealPick brings the marked section of the result into view. The source
@@ -1103,7 +1120,7 @@ function showMigration(): void {
 
   root.innerHTML = `
     <div class="modal-backdrop" data-backdrop>
-      <div class="modal wide">
+      <div class="modal migrate">
         <div class="modal-head">这份 AGENTS.md 以后放哪</div>
         <div class="modal-body">
           <div class="migrate-note">原来这份文件是你手写的，应用会接着整理它。<code>AGENTS.md</code> 从此由应用生成，你的原话写进 <code>.agents/configs/agentsmd/source.md</code>。以后改 <code>source.md</code>，成品自动跟着更新。</div>

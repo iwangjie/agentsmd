@@ -323,10 +323,13 @@ button {
 
 /* ---------- migration ---------- */
 
+.modal.migrate {
+  width: 468px;
+}
 .migrate-note {
   margin-bottom: 12px;
   font-size: 11.5px;
-  line-height: 1.6;
+  line-height: 1.65;
 }
 .migrate-note code,
 .migrate-where code {
@@ -339,13 +342,13 @@ button {
 }
 .migrate-choices {
   display: grid;
-  gap: 7px;
-  margin-bottom: 4px;
+  gap: 6px;
+  margin-bottom: 2px;
 }
 .migrate-choice {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 4px;
   padding: 10px 12px;
   text-align: left;
   background: var(--surface);
@@ -354,11 +357,13 @@ button {
   color: var(--text-2);
   transition:
     border-color 0.12s ease,
-    background 0.12s ease;
+    background 0.12s ease,
+    box-shadow 0.12s ease;
 }
 .migrate-choice:hover {
-  border-color: var(--accent);
-  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  box-shadow: 0 1px 3px rgba(170, 30, 55, 0.07);
 }
 .migrate-where {
   display: flex;
@@ -649,9 +654,37 @@ button {
   border-color: color-mix(in srgb, var(--warn) 30%, var(--border));
   background: color-mix(in srgb, var(--warn) 7%, var(--surface));
 }
+/* An action banner holds a decision that changes files: it is the first thing
+   in the stage and reads as an invitation, not a footnote. */
+.banner.action {
+  margin-top: 0;
+  padding: 8px 10px 8px 12px;
+  gap: 9px;
+  color: var(--text);
+  font-size: 11.5px;
+  border-color: color-mix(in srgb, var(--accent) 26%, var(--border));
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+}
+.banner.action svg {
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+  opacity: 1;
+}
+.banner.action b {
+  font-weight: 600;
+}
+.banner.action > span {
+  flex: 1;
+  min-width: 0;
+}
 .banner button {
   color: inherit;
   text-decoration: underline;
+}
+.banner.action button {
+  text-decoration: none;
+  flex: none;
 }
 
 /* ---------- settings ---------- */
