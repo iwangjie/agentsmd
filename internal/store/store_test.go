@@ -118,6 +118,59 @@ func TestLockRefusesSecondOwnerAndRecoversStaleOne(t *testing.T) {
 	}
 }
 
+// A recorded location outranks what happens to be on disk: a repository that
+// chose the nested place keeps it there even when an older root file is
+// somehow newer, and that root file is reported rather than silently used.
+func TestRecordedLocationOutranksDiskOrder(t *testing.T) {
+	root := t.TempDir()
+	rootDoc := filepath.Join(root, "AGENTS.md")
+	nestedDoc := filepath.Join(root, ".agents", "AGENTS.md")
+	if err := os.MkdirAll(filepath.Dir(nestedDoc), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedDoc, []byte("nested\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootDoc, []byte("root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	path, duplicate := ProjectDoc(root, DocumentNested)
+	if path != nestedDoc || duplicate != rootDoc {
+		t.Fatalf("nested record gave path=%q duplicate=%q", path, duplicate)
+	}
+	path, duplicate = ProjectDoc(root, DocumentRoot)
+	if path != rootDoc || duplicate != nestedDoc {
+		t.Fatalf("root record gave path=%q duplicate=%q", path, duplicate)
+	}
+}
+
+// Moving to the nested place leaves one document: the root file is gone, and
+// the store now reports where it points.
+func TestRelocateToNestedLeavesOneDocument(t *testing.T) {
+	root := t.TempDir()
+	st, err := NewProject(root, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(st.Path, []byte("text\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Relocate(DocumentNested); err != nil {
+		t.Fatal(err)
+	}
+	if st.Location != DocumentNested {
+		t.Fatalf("location = %q", st.Location)
+	}
+	if _, err := os.Stat(filepath.Join(root, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatal("the root document survived")
+	}
+	data, err := os.ReadFile(filepath.Join(root, ".agents", "AGENTS.md"))
+	if err != nil || string(data) != "text\n" {
+		t.Fatalf("moved text = %q, err = %v", data, err)
+	}
+}
+
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 	dir := t.TempDir()

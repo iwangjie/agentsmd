@@ -40,6 +40,9 @@ type Store struct {
 	// instructions, such as a root AGENTS.md left beside a newer
 	// .agents/AGENTS.md. It is reported, never written.
 	Duplicate string
+	// Location is where a project keeps its document: DocumentRoot or
+	// DocumentNested. It is empty for the global document.
+	Location string
 
 	lockPath string
 }
@@ -79,15 +82,43 @@ func New(path, stateDir string) (*Store, error) {
 // ProjectConfigDir is where a repository keeps what its team reviews.
 const ProjectConfigDir = ".agents/configs/agentsmd"
 
-// ProjectDoc picks the file agents read in a repository. The repository root is
-// where the format is defined and where every tool looks, so a file already
-// there is the document: opening a project adopts it rather than creating a
-// second one beside it. A repository that keeps its document in .agents keeps
-// it there. When both exist, the one last written is the document and the other
-// is reported as a leftover, so the app can say what to do with it.
-func ProjectDoc(root string) (path, duplicate string) {
+// Document locations a repository may choose between. Root is where the
+// AGENTS.md format puts the file and where every tool looks; Nested keeps it
+// beside the source, which a repository chooses when it wants the whole tool
+// directory in one place.
+const (
+	DocumentRoot   = "root"
+	DocumentNested = "nested"
+)
+
+// ProjectDoc picks the file agents read in a repository, and the second file
+// that also looks like instructions.
+//
+// A recorded choice wins, so a repository that moved its document keeps the
+// new place on every machine. Without a record: the repository root is where
+// the format is defined and where every tool looks, so a file already there is
+// the document. A repository that keeps it in .agents keeps it there. When both
+// exist, the one last written is the document and the other is reported as a
+// leftover, so the app can say what to do with it.
+func ProjectDoc(root string, recorded string) (path, duplicate string) {
 	rootDoc := filepath.Join(root, "AGENTS.md")
 	nestedDoc := filepath.Join(root, ".agents", "AGENTS.md")
+
+	if recorded != "" {
+		chosen := rootDoc
+		if recorded == DocumentNested {
+			chosen = nestedDoc
+		}
+		other := nestedDoc
+		if chosen == nestedDoc {
+			other = rootDoc
+		}
+		if _, exists := modTime(other); exists {
+			return chosen, other
+		}
+		return chosen, ""
+	}
+
 	rootAt, rootExists := modTime(rootDoc)
 	nestedAt, nestedExists := modTime(nestedDoc)
 	switch {
@@ -116,15 +147,36 @@ func modTime(path string) (time.Time, bool) {
 // NewProject resolves a repository's layout: one document for agents, and a
 // source file plus a decisions record beside it that the team commits.
 func NewProject(root, stateDir string) (*Store, error) {
-	path, duplicate := ProjectDoc(root)
 	dir := filepath.Join(root, filepath.FromSlash(ProjectConfigDir))
+	manifestPath := filepath.Join(dir, "state.json")
+	path, duplicate := ProjectDoc(root, recordedLocation(manifestPath))
+	location := DocumentRoot
+	if path == filepath.Join(root, ".agents", "AGENTS.md") {
+		location = DocumentNested
+	}
 	return makeStore(&Store{
 		Path:         path,
 		RawPath:      filepath.Join(dir, "source.md"),
-		ManifestPath: filepath.Join(dir, "state.json"),
+		ManifestPath: manifestPath,
 		Duplicate:    duplicate,
+		Location:     location,
 		StateDir:     stateDir,
 	})
+}
+
+// recordedLocation reads the document location a repository committed, if any.
+func recordedLocation(manifestPath string) string {
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return ""
+	}
+	var m struct {
+		Document string `json:"document"`
+	}
+	if json.Unmarshal(data, &m) != nil {
+		return ""
+	}
+	return m.Document
 }
 
 func makeStore(s *Store) (*Store, error) {
@@ -255,6 +307,69 @@ type Manifest struct {
 	Version  int            `json:"version"`
 	Options  prompt.Options `json:"options"`
 	Sections []Section      `json:"sections"`
+	// Document is where the repository keeps its AGENTS.md: "root" or
+	// "nested". It travels with the source so every clone edits the same file
+	// instead of having to guess from what happens to be on disk.
+	Document string `json:"document,omitempty"`
+}
+
+// Relocate points the store at the document location the author chose. Moving
+// to the nested place removes the root file, because two documents in one
+// repository is the state this decision exists to end; the caller archives the
+// text before asking for the move.
+func (s *Store) Relocate(location string) error {
+	// The source sits at <root>/.agents/configs/agentsmd/source.md, four
+	// levels below the repository root.
+	root := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(s.RawPath))))
+	rootDoc := filepath.Join(root, "AGENTS.md")
+	nestedDoc := filepath.Join(root, ".agents", "AGENTS.md")
+
+	switch location {
+	case DocumentNested:
+		data, err := os.ReadFile(rootDoc)
+		if err == nil {
+			if err := os.MkdirAll(filepath.Dir(nestedDoc), 0o755); err != nil {
+				return err
+			}
+			if err := writeAtomic(nestedDoc, data); err != nil {
+				return err
+			}
+			if err := os.Remove(rootDoc); err != nil && !errors.Is(err, os.ErrNotExist) {
+				// The copy landed, so the root file has to go: leaving both is
+				// the duplicate this migration removes.
+				return err
+			}
+		}
+		s.Path = nestedDoc
+		s.Location = DocumentNested
+	case DocumentRoot:
+		data, err := os.ReadFile(nestedDoc)
+		if err == nil {
+			if err := writeAtomic(rootDoc, data); err != nil {
+				return err
+			}
+			if err := os.Remove(nestedDoc); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		s.Path = rootDoc
+		s.Location = DocumentRoot
+	}
+	s.Duplicate = ""
+	return nil
+}
+
+// Archive keeps a copy of text in the backups directory, so text that is about
+// to be replaced or moved can be recovered.
+func (s *Store) Archive(text string) (string, error) {
+	if strings.TrimSpace(text) == "" {
+		return "", nil
+	}
+	target := s.backupPath()
+	if err := writeAtomic(target, []byte(text)); err != nil {
+		return "", err
+	}
+	return target, nil
 }
 
 // ReadManifest returns the committed manifest. A store without one, such as the
@@ -365,19 +480,25 @@ func (s *Store) Backup() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	target := s.backupPath()
+	if err := os.WriteFile(target, data, 0o644); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+// backupPath names the next free file in the backups directory, so two saves
+// in the same second keep both versions.
+func (s *Store) backupPath() string {
 	dir := filepath.Join(s.StateDir, "backups")
 	base := time.Now().Format("20060102-150405")
 	target := filepath.Join(dir, base+".md")
 	for i := 2; ; i++ {
 		if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
-			break
+			return target
 		}
 		target = filepath.Join(dir, fmt.Sprintf("%s-%d.md", base, i))
 	}
-	if err := os.WriteFile(target, data, 0o644); err != nil {
-		return "", err
-	}
-	return target, nil
 }
 
 // Write installs text as the global AGENTS.md, atomically.

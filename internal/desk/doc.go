@@ -1,6 +1,7 @@
 package desk
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -58,6 +59,9 @@ type doc struct {
 	// text, which is what happens the first time a repository that already had
 	// an AGENTS.md is opened.
 	adopted bool
+	// migrating is true when the document came from a hand-written file, so the
+	// page asks the author where it should live.
+	migrating bool
 }
 
 func newDoc(st *store.Store, scope prompt.Scope) *doc {
@@ -101,8 +105,13 @@ func (d *doc) adopt(saved store.State) {
 // the compiled document no longer holds. It takes this machine's state with it,
 // so a reload after a branch switch sees the rewrites that were saved then.
 func (d *doc) load() {
-	d.recover()
 	d.adopt(d.store.LoadState())
+	// Both of these are judged before any file is created: a repository whose
+	// source does not exist yet is either an older layout to settle or a crash
+	// to recover, and asking must not decide which.
+	migrating := d.needsMigration()
+	d.recover()
+	d.migrating = migrating
 	d.adoptExisting()
 
 	raw, _, err := d.store.ReadRaw()
@@ -123,8 +132,91 @@ func (d *doc) load() {
 	d.applyCompiled()
 	if d.store.Duplicate != "" {
 		d.setMessage("这个仓库有两份 AGENTS.md："+d.reportName()+" 在用，另一份是 "+filepath.Base(filepath.Dir(d.store.Duplicate))+"/AGENTS.md", "warning")
+	} else if d.migrating {
+		d.setMessage("这个仓库的说明文件还没有决定放在哪，看一眼迁移选项", "info")
 	} else if d.adopted {
 		d.setMessage("已接手仓库原有的 AGENTS.md，原文另存为 source.md", "success")
+	}
+}
+
+// needsMigration reports whether this repository still has the older layout: a
+// document an author wrote by hand, with no source file and no record beside
+// it. The app adopts such a file as a source on open; that is the moment its
+// role changes from something the author edits to something the app generates,
+// and the author should decide where it lives.
+//
+// The source is checked on disk rather than through ReadRaw, which seeds a
+// source from the document: asking the question must not answer it.
+func (d *doc) needsMigration() bool {
+	if d.store.ManifestPath == "" || d.info.Kind != "project" {
+		return false
+	}
+	if _, err := os.Stat(d.store.RawPath); err == nil {
+		return false
+	}
+	if _, ok, _ := d.store.ReadManifest(); ok {
+		return false
+	}
+	text, exists, err := d.store.ReadSource()
+	return err == nil && exists && strings.TrimSpace(text) != ""
+}
+
+// Migrate moves the document to the place the author chose and archives the
+// file they wrote, so a repository without version control can still get its
+// old text back. "root" keeps the document where the format puts it; "nested"
+// moves it under .agents, beside the source. Choosing nested deletes the root
+// file, which is the point of choosing it, so the archive is written first.
+func (d *doc) Migrate(location string) {
+	if d.store.ManifestPath == "" || d.info.Kind != "project" {
+		return
+	}
+	text := d.raw
+	if strings.TrimSpace(text) == "" {
+		if kept, exists, err := d.store.ReadSource(); err == nil && exists {
+			text = kept
+		}
+	}
+
+	if archived, err := d.store.Archive(text); err != nil {
+		d.setMessage("存档失败，未迁移："+err.Error(), "error")
+		return
+	} else if archived != "" {
+		d.lastBackup = filepath.Base(archived)
+	}
+
+	want := store.DocumentRoot
+	if location == store.DocumentNested {
+		want = store.DocumentNested
+	}
+	if err := d.store.Relocate(want); err != nil {
+		d.setMessage("迁移失败："+err.Error(), "error")
+		return
+	}
+	d.store.Duplicate = ""
+	if err := d.store.WriteRaw(text); err != nil {
+		d.setMessage("写入原文失败："+err.Error(), "error")
+		return
+	}
+	d.rawHash = prompt.Hash(text)
+
+	// The document is written again where it now lives, and the record carries
+	// the choice so every clone edits the same file. What the move left behind
+	// counts as the app's own text, so the write below may replace it and the
+	// page will not report it as someone else's edit.
+	if moved, exists, err := d.store.ReadSource(); err == nil {
+		d.disk, d.written, d.fileExists, d.foreign = moved, moved, exists, false
+	}
+	d.writeCompiled()
+	if written, exists, err := d.store.ReadSource(); err == nil {
+		d.disk, d.written, d.fileExists = written, written, exists
+	}
+	d.info = docInfo(d.store, d.scope)
+	d.commit()
+	d.migrating = false
+	if want == store.DocumentNested {
+		d.setMessage("已迁移：成品移到 "+d.reportName()+"，原文是 source.md，旧文本存进了本机备份", "success")
+	} else {
+		d.setMessage("已就位：成品是 "+d.reportName()+"，原文是 source.md，旧文本存进了本机备份", "success")
 	}
 }
 
@@ -660,7 +752,7 @@ func (d *doc) commit() {
 	if d.store.ManifestPath == "" {
 		return
 	}
-	manifest := store.Manifest{Version: 1, Options: d.options}
+	manifest := store.Manifest{Version: 1, Options: d.options, Document: d.store.Location}
 	for _, m := range d.modules {
 		published := ""
 		if strings.TrimSpace(m.Organized) != "" && m.OrganizedHash == m.SourceHash {

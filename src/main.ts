@@ -420,6 +420,9 @@ function banner(snap: Snapshot): string {
       relativeTo(snap.scope.root, snap.duplicate),
     )}</code> 会被 agent 一并读到。删掉用不上的那一份。<button class="linkish" id="reveal-duplicate">在访达中显示</button></span></div>`;
   }
+  if (snap.migrating) {
+    return `<div class="banner warn">${icons.alert}<span>这个仓库的 AGENTS.md 原来是你手写的，现在由应用生成。成品和原文放在哪，需要你定一次。<button class="linkish" id="choose-migration">选定位置</button></span></div>`;
+  }
   if (snap.foreign) {
     return `<div class="banner warn">${icons.alert}<span>${esc(
       fileName(snap.displayPath),
@@ -714,6 +717,7 @@ function wire(): void {
       showMerged();
       return;
     }
+    if (route("#choose-migration")) return void showMigration();
     if (route("#reveal-duplicate")) return void Agents.revealDuplicate();
     if (route("#reveal")) return void Agents.reveal();
     if (route("#backups")) return void showBackups();
@@ -1084,6 +1088,54 @@ function promptName(initial: string, done: (name: string) => void): void {
   requestAnimationFrame(() => {
     input?.focus();
     input?.select();
+  });
+}
+
+/** showMigration asks where a repository's document should live. The question
+ * exists because adopting a hand-written AGENTS.md changes what the file is:
+ * it stops being the thing the author edits and becomes the thing the app
+ * generates, with the author's own words kept in source.md. Both answers are
+ * legitimate, so the app presents the trade and lets the author choose. */
+function showMigration(): void {
+  const root = document.getElementById("modal-root");
+  const snap = state.snapshot;
+  if (!root || !snap) return;
+
+  root.innerHTML = `
+    <div class="modal-backdrop" data-backdrop>
+      <div class="modal wide">
+        <div class="modal-head">这份 AGENTS.md 以后放哪</div>
+        <div class="modal-body">
+          <div class="migrate-note">原来这份文件是你手写的，应用会接着整理它。<code>AGENTS.md</code> 从此由应用生成，你的原话写进 <code>.agents/configs/agentsmd/source.md</code>。以后改 <code>source.md</code>，成品自动跟着更新。</div>
+          <div class="migrate-choices">
+            <button class="migrate-choice" data-where="root" aria-label="放在仓库根目录">
+              <span class="migrate-where"><code>AGENTS.md</code><span class="migrate-tag">推荐</span></span>
+              <span class="migrate-desc">留在仓库根目录，所有工具都认得。CLAUDE.md 等靠软链的工具也照旧。</span>
+            </button>
+            <button class="migrate-choice" data-where="nested" aria-label="放在 .agents 目录">
+              <span class="migrate-where"><code>.agents/AGENTS.md</code></span>
+              <span class="migrate-desc">挪进 .agents，和原文放在一起，根目录少一个文件。只认根目录的工具会读不到。</span>
+            </button>
+          </div>
+          <div class="setting-note">无论选哪个，你原来的文字都会先存一份到本机备份，原件随后由应用接管。这个选择记在仓库里，换台机器也一样。</div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn" data-cancel>稍后</button>
+        </div>
+      </div>
+    </div>`;
+
+  const close = () => closeModal();
+  root.querySelector("[data-cancel]")?.addEventListener("click", close);
+  root.querySelector("[data-backdrop]")?.addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) close();
+  });
+  root.querySelectorAll<HTMLElement>("[data-where]").forEach((el) => {
+    el.addEventListener("click", async () => {
+      const next = await Agents.migrate(el.dataset.where!);
+      apply(next, { replaceDraft: true });
+      close();
+    });
   });
 }
 

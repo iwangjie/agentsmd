@@ -104,6 +104,10 @@ type Snapshot struct {
 	// instructions, such as a root AGENTS.md beside a newer .agents/AGENTS.md.
 	// The app edits one of them and names the other instead of writing to it.
 	Duplicate string `json:"duplicate"`
+	// Migrating is true when the repository's document came from a file the
+	// author wrote by hand, before the app managed it. The page asks where the
+	// document should live, because adopting it changes its role.
+	Migrating bool `json:"migrating"`
 	// Foreign is true when the compiled file changed outside the app, so the
 	// next write would clobber it.
 	Foreign   bool       `json:"foreign"`
@@ -214,13 +218,23 @@ func (s *Service) openRecorded(recent store.Recent) {
 		}
 		return
 	}
+	d := s.loadProject(dir)
+	if d != nil {
+		s.projects[dir.ID] = d
+	}
+}
+
+// loadProject reads one repository's document without touching the window. It
+// is the one place a project is built, so opening from the menu, from the
+// command line and from a remembered session build it the same way.
+func (s *Service) loadProject(dir project.Dir) *doc {
 	st, err := store.NewProject(dir.Root, s.scopeStateDir(dir.ID))
 	if err != nil {
-		return
+		return nil
 	}
 	d := newDoc(st, projectScope(dir))
 	d.load()
-	s.projects[dir.ID] = d
+	return d
 }
 
 // scopeStateDir keeps one project's rewrites, backups and recovery copy in a
@@ -397,6 +411,7 @@ func (s *Service) snapshot() Snapshot {
 		Dirty:       prompt.Normalize(d.effective) != prompt.Normalize(d.disk),
 		RawStale:    d.rawStale,
 		Duplicate:   d.store.Duplicate,
+		Migrating:   d.migrating,
 		Foreign:     d.foreign,
 		Conflicts:   d.conflicts,
 		Backups:     d.store.Backups(),
@@ -750,6 +765,17 @@ func (s *Service) ResolveConflict(id, choice string) Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.active.resolve(id, choice)
+	return s.snapshot()
+}
+
+// Migrate settles where a repository's document lives after the app adopted a
+// file the author wrote by hand. "nested" moves it under .agents and removes
+// the root file; "root" keeps it where the format puts it. Either way the old
+// text is archived on this machine first.
+func (s *Service) Migrate(location string) Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active.Migrate(location)
 	return s.snapshot()
 }
 

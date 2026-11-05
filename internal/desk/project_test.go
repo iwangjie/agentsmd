@@ -686,9 +686,117 @@ func TestEmptyAnswerIsRetried(t *testing.T) {
 	}
 }
 
+// A hand-written document with no source and no record is the older layout. It
+// is adopted as a source, and the page is told to ask where it should live,
+// because adopting it changes the file's role from authored to generated.
+func TestHandWrittenDocumentAsksWhereItLives(t *testing.T) {
+	root := newProject(t)
+	write(t, filepath.Join(root, "AGENTS.md"), "## 规则\n- 手写的。\n")
+
+	s := newService(t, "")
+	snap := s.OpenPath(root)
+	if !snap.Migrating {
+		t.Fatal("a hand-written document did not ask where it lives")
+	}
+	if snap.Raw != "## 规则\n- 手写的。\n" {
+		t.Fatalf("text not adopted: %q", snap.Raw)
+	}
+
+	// Once the author settled it, the question is not asked again.
+	snap = s.Migrate(store.DocumentRoot)
+	if snap.Migrating {
+		t.Fatal("the question came back after settling it")
+	}
+	again := newService(t, "")
+	if again.OpenPath(root).Migrating {
+		t.Fatal("a settled repository asked again on the next launch")
+	}
+}
+
+// Choosing the nested place moves the document, removes the root file, and
+// keeps the author's own words in an archive on this machine first: the
+// repository in front of us may not be under version control at all.
+func TestMigrateNestedMovesAndArchives(t *testing.T) {
+	root := newProject(t)
+	hand := "## 规则\n- 手写的。\n"
+	write(t, filepath.Join(root, "AGENTS.md"), hand)
+
+	s := newService(t, "")
+	s.OpenPath(root)
+	snap := s.Migrate(store.DocumentNested)
+
+	if _, err := os.Stat(filepath.Join(root, "AGENTS.md")); err == nil {
+		t.Fatal("the root document survived the move")
+	}
+	moved := filepath.Join(root, ".agents", "AGENTS.md")
+	if _, err := os.Stat(moved); err != nil {
+		t.Fatalf("document not moved: %v", err)
+	}
+	if snap.Path != moved {
+		t.Fatalf("scope path = %q, want %q", snap.Path, moved)
+	}
+	// The move wrote the document itself; that write is not someone else's.
+	if snap.Foreign {
+		t.Fatal("the app reported its own move as an outside edit")
+	}
+
+	// The old text is recoverable from this machine's backups.
+	s.mu.Lock()
+	backupDir := filepath.Join(s.active.store.StateDir, "backups")
+	s.mu.Unlock()
+	entries, err := os.ReadDir(backupDir)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("nothing archived: %v", err)
+	}
+	found := false
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(backupDir, e.Name()))
+		if err == nil && string(data) == hand {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("the hand-written text is not in the archive")
+	}
+
+	// The choice travels with the repository, so every clone edits this file.
+	m, ok, err := readManifest(t, root)
+	if err != nil || !ok {
+		t.Fatalf("manifest: ok=%v err=%v", ok, err)
+	}
+	if m.Document != store.DocumentNested {
+		t.Fatalf("recorded location = %q", m.Document)
+	}
+}
+
+// Choosing the root keeps the file where the format puts it and still records
+// the decision, so the app never asks again.
+func TestMigrateRootKeepsTheFileWhereToolsLook(t *testing.T) {
+	root := newProject(t)
+	write(t, filepath.Join(root, "AGENTS.md"), "## 规则\n- 留下的。\n")
+
+	s := newService(t, "")
+	s.OpenPath(root)
+	s.Migrate(store.DocumentRoot)
+
+	if _, err := os.Stat(filepath.Join(root, "AGENTS.md")); err != nil {
+		t.Fatalf("root document removed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".agents", "AGENTS.md")); err == nil {
+		t.Fatal("a nested document appeared")
+	}
+	m, ok, err := readManifest(t, root)
+	if err != nil || !ok {
+		t.Fatalf("manifest: ok=%v err=%v", ok, err)
+	}
+	if m.Document != store.DocumentRoot {
+		t.Fatalf("recorded location = %q", m.Document)
+	}
+}
+
 func docPath(t *testing.T, root string) string {
 	t.Helper()
-	path, _ := store.ProjectDoc(root)
+	path, _ := store.ProjectDoc(root, "")
 	return path
 }
 

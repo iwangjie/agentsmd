@@ -142,6 +142,12 @@ export interface Snapshot {
    */
   duplicate: string;
   /**
+   * Migrating is true when the repository's document came from a file the
+   * author wrote by hand, before the app managed it. The page asks where the
+   * document should live, because adopting it changes its role.
+   */
+  migrating: boolean;
+  /**
    * Foreign is true when the compiled file changed outside the app, so the
    * next write would clobber it.
    */
@@ -209,6 +215,15 @@ export const Agents = {
   /** Forget drops a project from the list. Its files stay where they are. */
   forget(id: string): Promise<Snapshot> {
     return call("Agents.Forget", id);
+  },
+  /**
+   * Migrate settles where a repository's document lives after the app adopted a
+   * file the author wrote by hand. "nested" moves it under .agents and removes
+   * the root file; "root" keeps it where the format puts it. Either way the old
+   * text is archived on this machine first.
+   */
+  migrate(location: string): Promise<Snapshot> {
+    return call("Agents.Migrate", location);
   },
   /**
    * OpenPath switches to the project that holds path, adding it to the remembered
