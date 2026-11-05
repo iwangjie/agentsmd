@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"agentsmd/internal/project"
 	"agentsmd/internal/prompt"
@@ -47,7 +48,7 @@ func TestProjectLayoutIsCommitted(t *testing.T) {
 	s.Apply()
 
 	for _, path := range []string{
-		filepath.Join(root, ".agents", "AGENTS.md"),
+		docPath(t, root),
 		filepath.Join(root, ".agents", "configs", "agentsmd", "source.md"),
 		filepath.Join(root, ".agents", "configs", "agentsmd", "state.json"),
 	} {
@@ -82,7 +83,7 @@ func TestFreshCloneAdoptsPublishedSections(t *testing.T) {
 	source := "## 测试\n- 用 `bun test`。\n"
 	published := "## Testing\n- Run `bun test`.\n"
 	write(t, filepath.Join(dir, "source.md"), source)
-	write(t, filepath.Join(root, ".agents", "AGENTS.md"), published)
+	write(t, docPath(t, root), published)
 	module := prompt.Parse(source)[0]
 	manifest := store.Manifest{
 		Version: 1,
@@ -127,7 +128,7 @@ func TestProjectWriteRefusesForeignChange(t *testing.T) {
 	s, root := newProjectService(t)
 	s.SetRaw("## 测试\n- 用 `bun test`。\n")
 
-	target := filepath.Join(root, ".agents", "AGENTS.md")
+	target := docPath(t, root)
 	write(t, target, "## Testing\n- Rewritten by a teammate.\n")
 
 	snap := s.SetAll(false)
@@ -346,7 +347,7 @@ func TestConflictingSectionIsOfferedBothVersions(t *testing.T) {
 
 	// A teammate commits a different wording for the first section while this
 	// machine edits the same section.
-	target := filepath.Join(root, ".agents", "AGENTS.md")
+	target := docPath(t, root)
 	write(t, target, `## 测试
 - 用 `+"`bun test --watch`"+`。
 
@@ -395,7 +396,7 @@ func TestResolvingWithMineKeepsOtherSections(t *testing.T) {
 	s.mu.Unlock()
 	s.Apply()
 
-	target := filepath.Join(root, ".agents", "AGENTS.md")
+	target := docPath(t, root)
 	write(t, target, "## Testing\n- Run `bun test --watch`.\n")
 
 	// This machine's own edit gives the conflict a second side.
@@ -413,6 +414,121 @@ func TestResolvingWithMineKeepsOtherSections(t *testing.T) {
 	if strings.Contains(string(onDisk), "--watch") {
 		t.Fatalf("the teammate's wording survived a mine choice: %s", onDisk)
 	}
+}
+
+// docPath is the file the app treats as a repository's document, resolved the
+// way opening the project resolves it.
+// A repository that already has a root AGENTS.md keeps it. Opening the project
+// edits that file: no second document appears beside it, and the text that was
+// there becomes the draft.
+func TestExistingRootDocumentIsAdopted(t *testing.T) {
+	root := newProject(t)
+	existing := "## 已有规则\n- 别再来一份。\n"
+	write(t, filepath.Join(root, "AGENTS.md"), existing)
+
+	s := newService(t, "")
+	snap := s.OpenPath(root)
+
+	if snap.Path != filepath.Join(root, "AGENTS.md") {
+		t.Fatalf("document = %q", snap.Path)
+	}
+	if snap.Raw != existing {
+		t.Fatalf("existing text not adopted: %q", snap.Raw)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".agents", "AGENTS.md")); err == nil {
+		t.Fatal("a second document was created beside the existing one")
+	}
+	if _, err := os.Stat(filepath.Join(root, ".agents", "configs", "agentsmd", "source.md")); err != nil {
+		t.Fatalf("the source was not kept: %v", err)
+	}
+
+	// Editing it here writes the file the repository already had.
+	snap = s.SetRaw("## 已有规则\n- 改过了。\n")
+	s.Apply()
+	onDisk, err := os.ReadFile(filepath.Join(root, "AGENTS.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(onDisk), "改过了") {
+		t.Fatalf("the repository's own file was not the one written: %s", onDisk)
+	}
+}
+
+// A repository that keeps its document in .agents keeps it there: the existing
+// layout is respected rather than replaced.
+func TestExistingNestedDocumentIsKept(t *testing.T) {
+	root := newProject(t)
+	write(t, filepath.Join(root, ".agents", "AGENTS.md"), "## 项目\n- 用 `.agents`。\n")
+
+	s := newService(t, "")
+	snap := s.OpenPath(root)
+
+	if snap.Path != filepath.Join(root, ".agents", "AGENTS.md") {
+		t.Fatalf("document = %q", snap.Path)
+	}
+	if _, err := os.Stat(filepath.Join(root, "AGENTS.md")); err == nil {
+		t.Fatal("a root document was created beside the existing nested one")
+	}
+}
+
+// Two documents in one repository is a state the app reports rather than
+// silently picking one: the newer is edited, the other is named so the author
+// can remove it.
+func TestTwoDocumentsAreReported(t *testing.T) {
+	root := newProject(t)
+	write(t, filepath.Join(root, "AGENTS.md"), "## 旧的\n- 根目录这份。\n")
+	nested := filepath.Join(root, ".agents", "AGENTS.md")
+	write(t, nested, "## 新的\n- .agents 这份。\n")
+	later := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(nested, later, later); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newService(t, "")
+	snap := s.OpenPath(root)
+
+	if snap.Path != nested {
+		t.Fatalf("document = %q, want the newer one", snap.Path)
+	}
+	if !strings.Contains(snap.Message, "两份") {
+		t.Fatalf("duplicate not reported: %q", snap.Message)
+	}
+	if !strings.Contains(snap.Message, "AGENTS.md") {
+		t.Fatalf("the leftover was not named: %q", snap.Message)
+	}
+}
+
+// A launch starts on the document the author was last editing, so reopening the
+// app does not silently drop a project back to the global file.
+func TestLaunchRestoresTheLastScope(t *testing.T) {
+	s, root := newProjectService(t)
+	target, err := project.Find(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	again, err := New(s.global.store.Path, s.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.active.scope.Kind != "project" || again.active.info.ID != target.ID {
+		t.Fatalf("launched on %+v, want the project", again.active.info)
+	}
+
+	again.UseGlobal()
+	third, err := New(s.global.store.Path, s.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if third.active.scope.Kind != "global" {
+		t.Fatalf("launched on %+v, want the global document", third.active.info)
+	}
+}
+
+func docPath(t *testing.T, root string) string {
+	t.Helper()
+	path, _ := store.ProjectDoc(root)
+	return path
 }
 
 func write(t *testing.T, path, text string) {

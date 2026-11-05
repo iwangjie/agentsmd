@@ -100,6 +100,10 @@ type Snapshot struct {
 	// RawStale is true when the source file changed on disk under us: the
 	// page offers to reload instead of saving over a teammate's edit.
 	RawStale bool `json:"rawStale"`
+	// Duplicate is a second file in the repository that also looks like its
+	// instructions, such as a root AGENTS.md beside a newer .agents/AGENTS.md.
+	// The app edits one of them and names the other instead of writing to it.
+	Duplicate string `json:"duplicate"`
 	// Foreign is true when the compiled file changed outside the app, so the
 	// next write would clobber it.
 	Foreign   bool       `json:"foreign"`
@@ -182,6 +186,15 @@ func New(agentsPath, stateDir string) (*Service, error) {
 	for _, recent := range s.settings.Recent {
 		s.openRecorded(recent)
 	}
+	// A launch starts where the author left off: the project that was open,
+	// or the global document when that project is gone.
+	if s.settings.Active != "" {
+		if d, ok := s.projects[s.settings.Active]; ok {
+			s.active = d
+		} else {
+			s.settings.Active = ""
+		}
+	}
 	return s, nil
 }
 
@@ -196,6 +209,9 @@ func (s *Service) openRecorded(recent store.Recent) {
 	dir, err := project.Find(recent.Root)
 	if err != nil || dir.ID != recent.ID {
 		s.settings.Recent = withoutRecent(s.settings.Recent, recent.ID)
+		if s.settings.Active == recent.ID {
+			s.settings.Active = ""
+		}
 		return
 	}
 	st, err := store.NewProject(dir.Root, s.scopeStateDir(dir.ID))
@@ -312,6 +328,9 @@ func (s *Service) Forget(id string) Snapshot {
 	}
 	delete(s.projects, id)
 	s.settings.Recent = withoutRecent(s.settings.Recent, id)
+	if s.settings.Active == id {
+		s.settings.Active = ""
+	}
 	s.global.store.SaveSettings(s.settings)
 	return s.snapshot()
 }
@@ -325,6 +344,11 @@ func (s *Service) switchTo(d *doc) {
 	}
 	s.active = d
 	d.refresh()
+	s.settings.Active = ""
+	if d.scope.Root != "" {
+		s.settings.Active = d.info.ID
+	}
+	s.global.store.SaveSettings(s.settings)
 }
 
 func withoutRecent(list []store.Recent, id string) []store.Recent {
@@ -372,6 +396,7 @@ func (s *Service) snapshot() Snapshot {
 		CompileNote: d.compileNote,
 		Dirty:       prompt.Normalize(d.effective) != prompt.Normalize(d.disk),
 		RawStale:    d.rawStale,
+		Duplicate:   d.store.Duplicate,
 		Foreign:     d.foreign,
 		Conflicts:   d.conflicts,
 		Backups:     d.store.Backups(),
@@ -738,6 +763,18 @@ func (s *Service) Reveal() error {
 	s.mu.Lock()
 	path := s.active.store.Path
 	s.mu.Unlock()
+	return Reveal(path)
+}
+
+// RevealDuplicate shows the second document in a repository that has two, so
+// the author can decide which one to keep and delete the other themselves.
+func (s *Service) RevealDuplicate() error {
+	s.mu.Lock()
+	path := s.active.store.Duplicate
+	s.mu.Unlock()
+	if path == "" {
+		return nil
+	}
 	return Reveal(path)
 }
 

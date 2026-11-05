@@ -4,9 +4,10 @@ node_modules/
 /.mygo/
 mygo_windows_*.syso
 
-# Local agent skills and editor/Tooling state
+# Local agent skills and editor/Tooling state. The project's own document lives
+# at the repository root as AGENTS.md, which is not ignored; only the source and
+# decisions under .agents are let through here.
 /.agents/*
-!/.agents/AGENTS.md
 !/.agents/configs/
 !/.agents/configs/**
 .DS_Store

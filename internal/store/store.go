@@ -36,6 +36,10 @@ type Store struct {
 	// documents. It is empty for the global document, whose decisions are
 	// this machine's alone.
 	ManifestPath string
+	// Duplicate is a second document that also looks like this repository's
+	// instructions, such as a root AGENTS.md left beside a newer
+	// .agents/AGENTS.md. It is reported, never written.
+	Duplicate string
 
 	lockPath string
 }
@@ -75,14 +79,50 @@ func New(path, stateDir string) (*Store, error) {
 // ProjectConfigDir is where a repository keeps what its team reviews.
 const ProjectConfigDir = ".agents/configs/agentsmd"
 
+// ProjectDoc picks the file agents read in a repository. The repository root is
+// where the format is defined and where every tool looks, so a file already
+// there is the document: opening a project adopts it rather than creating a
+// second one beside it. A repository that keeps its document in .agents keeps
+// it there. When both exist, the one last written is the document and the other
+// is reported as a leftover, so the app can say what to do with it.
+func ProjectDoc(root string) (path, duplicate string) {
+	rootDoc := filepath.Join(root, "AGENTS.md")
+	nestedDoc := filepath.Join(root, ".agents", "AGENTS.md")
+	rootAt, rootExists := modTime(rootDoc)
+	nestedAt, nestedExists := modTime(nestedDoc)
+	switch {
+	case rootExists && nestedExists:
+		if nestedAt.After(rootAt) {
+			return nestedDoc, rootDoc
+		}
+		return rootDoc, nestedDoc
+	case nestedExists:
+		return nestedDoc, ""
+	default:
+		return rootDoc, ""
+	}
+}
+
+// modTime reports when a file was last written, and whether it is a file at
+// all.
+func modTime(path string) (time.Time, bool) {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return time.Time{}, false
+	}
+	return info.ModTime(), true
+}
+
 // NewProject resolves a repository's layout: one document for agents, and a
 // source file plus a decisions record beside it that the team commits.
 func NewProject(root, stateDir string) (*Store, error) {
+	path, duplicate := ProjectDoc(root)
 	dir := filepath.Join(root, filepath.FromSlash(ProjectConfigDir))
 	return makeStore(&Store{
-		Path:         filepath.Join(root, ".agents", "AGENTS.md"),
+		Path:         path,
 		RawPath:      filepath.Join(dir, "source.md"),
 		ManifestPath: filepath.Join(dir, "state.json"),
+		Duplicate:    duplicate,
 		StateDir:     stateDir,
 	})
 }
@@ -91,10 +131,11 @@ func makeStore(s *Store) (*Store, error) {
 	if s.StateDir == "" {
 		return nil, errors.New("状态目录为空")
 	}
+	// The document's own directory is made here because a switch must be able
+	// to write it at once; everything under the state directory likewise. The
+	// source and its record are created by their first write, so opening a
+	// repository leaves no empty folders in a checkout.
 	dirs := []string{filepath.Dir(s.Path), filepath.Join(s.StateDir, "backups"), filepath.Join(s.StateDir, "cache")}
-	if s.ManifestPath != "" {
-		dirs = append(dirs, filepath.Dir(s.ManifestPath))
-	}
 	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return nil, err
@@ -104,10 +145,13 @@ func makeStore(s *Store) (*Store, error) {
 }
 
 // Settings is what the app remembers regardless of which document is open: the
-// model, and the projects it worked in.
+// model, the projects it worked in, and the one it was showing.
 type Settings struct {
 	Model  string   `json:"model"`
 	Recent []Recent `json:"recent"`
+	// Active is the ID of the project the window was showing last, empty for
+	// the global document. A launch starts where the author left off.
+	Active string `json:"active"`
 }
 
 // Recent is one project the app can reopen.

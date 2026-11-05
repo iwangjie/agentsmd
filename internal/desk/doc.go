@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"agentsmd/internal/project"
 	"agentsmd/internal/prompt"
 	"agentsmd/internal/store"
 )
@@ -53,13 +54,18 @@ type doc struct {
 	foreign   bool
 	rawStale  bool
 	conflicts []Conflict
+	// adopted is true when the document on disk became this machine's source
+	// text, which is what happens the first time a repository that already had
+	// an AGENTS.md is opened.
+	adopted bool
 }
 
 func newDoc(st *store.Store, scope prompt.Scope) *doc {
 	return &doc{store: st, scope: scope, cache: st.Cache(), info: docInfo(st, scope)}
 }
 
-// docInfo describes one document for the switcher.
+// docInfo describes one document for the switcher. A project's ID is its
+// stable identity, which is also what the app remembers as the last scope.
 func docInfo(st *store.Store, scope prompt.Scope) ScopeInfo {
 	info := ScopeInfo{
 		Kind:        scope.Kind,
@@ -71,6 +77,10 @@ func docInfo(st *store.Store, scope prompt.Scope) ScopeInfo {
 	}
 	if scope.Kind == "global" {
 		info.Name = "全局"
+		return info
+	}
+	if dir, err := project.Find(scope.Root); err == nil {
+		info.ID = dir.ID
 	}
 	return info
 }
@@ -93,6 +103,7 @@ func (d *doc) adopt(saved store.State) {
 func (d *doc) load() {
 	d.recover()
 	d.adopt(d.store.LoadState())
+	d.adoptExisting()
 
 	raw, _, err := d.store.ReadRaw()
 	if err != nil {
@@ -110,6 +121,43 @@ func (d *doc) load() {
 	d.modules = carry(prompt.Parse(raw), d.saved)
 	d.adoptManifest()
 	d.applyCompiled()
+	if d.store.Duplicate != "" {
+		d.setMessage("这个仓库有两份 AGENTS.md："+d.reportName()+" 在用，另一份是 "+filepath.Base(filepath.Dir(d.store.Duplicate))+"/AGENTS.md", "warning")
+	} else if d.adopted {
+		d.setMessage("已接手仓库原有的 AGENTS.md，原文另存为 source.md", "success")
+	}
+}
+
+// reportName is the document's path as the author reads it: relative to the
+// repository root for a project, absolute for the global file.
+func (d *doc) reportName() string {
+	if d.scope.Root != "" {
+		if rel, err := filepath.Rel(d.scope.Root, d.store.Path); err == nil {
+			return rel
+		}
+	}
+	return d.store.Path
+}
+
+// adoptExisting turns a repository's own AGENTS.md into this document's source
+// text. A team that already wrote the file the format is named after must not
+// be handed a second, empty one: the first open takes their text as the draft,
+// so editing it here rewrites that same file.
+func (d *doc) adoptExisting() {
+	if d.store.ManifestPath == "" {
+		return
+	}
+	if _, ok, err := d.store.ReadRaw(); err != nil || ok {
+		return
+	}
+	text, exists, err := d.store.ReadSource()
+	if err != nil || !exists || strings.TrimSpace(text) == "" {
+		return
+	}
+	if err := d.store.WriteRaw(text); err != nil {
+		return
+	}
+	d.adopted = true
 }
 
 // carry restores what is known about each module onto a fresh parse of the

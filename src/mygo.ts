@@ -136,6 +136,12 @@ export interface Snapshot {
    */
   rawStale: boolean;
   /**
+   * Duplicate is a second file in the repository that also looks like its
+   * instructions, such as a root AGENTS.md beside a newer .agents/AGENTS.md.
+   * The app edits one of them and names the other instead of writing to it.
+   */
+  duplicate: string;
+  /**
    * Foreign is true when the compiled file changed outside the app, so the
    * next write would clobber it.
    */
@@ -249,6 +255,13 @@ export const Agents = {
   /** RevealBackups opens the backups folder of the document on screen. */
   revealBackups(): Promise<void> {
     return call("Agents.RevealBackups");
+  },
+  /**
+   * RevealDuplicate shows the second document in a repository that has two, so
+   * the author can decide which one to keep and delete the other themselves.
+   */
+  revealDuplicate(): Promise<void> {
+    return call("Agents.RevealDuplicate");
   },
   /** SetAll switches every module at once. */
   setAll(enabled: boolean): Promise<Snapshot> {

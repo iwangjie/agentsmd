@@ -349,6 +349,12 @@ function shortPath(path: string): string {
   return cut > 0 ? "~" + path.slice(cut) : path;
 }
 
+/** relativeTo names a file the way its repository does, which is how a
+ * developer recognises it in a git diff. */
+function relativeTo(root: string, path: string): string {
+  return root && path.startsWith(root + "/") ? path.slice(root.length + 1) : shortPath(path);
+}
+
 function fileName(path: string): string {
   return path.slice(path.lastIndexOf("/") + 1);
 }
@@ -406,6 +412,13 @@ function banner(snap: Snapshot): string {
     )}」${more}在你编辑期间被别人改过。<button class="linkish" data-conflict="${esc(
       first.id,
     )}">逐处处理</button></span></div>`;
+  }
+  if (snap.duplicate) {
+    return `<div class="banner warn">${icons.alert}<span>这个仓库有两份说明文件：在用 <code>${esc(
+      relativeTo(snap.scope.root, snap.path),
+    )}</code>，另一份 <code>${esc(
+      relativeTo(snap.scope.root, snap.duplicate),
+    )}</code> 会被 agent 一并读到。删掉用不上的那一份。<button class="linkish" id="reveal-duplicate">在访达中显示</button></span></div>`;
   }
   if (snap.foreign) {
     return `<div class="banner warn">${icons.alert}<span>${esc(
@@ -701,6 +714,7 @@ function wire(): void {
       showMerged();
       return;
     }
+    if (route("#reveal-duplicate")) return void Agents.revealDuplicate();
     if (route("#reveal")) return void Agents.reveal();
     if (route("#backups")) return void showBackups();
     if (route("#reload")) return void reload();
@@ -924,10 +938,18 @@ function showSettings(snap: Snapshot): void {
             <span class="setting-label">生效</span>
             <code class="setting-value">${esc(snap.scope.path)}</code>
           </div>
+          ${
+            snap.duplicate
+              ? `<div class="setting-row">
+                   <span class="setting-label">另一份</span>
+                   <code class="setting-value warn">${esc(snap.duplicate)}</code>
+                 </div>`
+              : ""
+          }
           <div class="setting-note">${
             snap.scope.kind === "global"
               ? "原文永远保留；AGENTS.md 是整理后被 agent 读取的版本，每次写入前都会自动备份。"
-              : "两个文件和决定记录都跟着仓库走，团队共享；重写结果、备份留在本机。应用不会写入 git 之外没见过的改动。"
+              : "仓库里原本已有的 AGENTS.md 会被直接接手，不会再建第二份；两个文件和决定记录跟着仓库走，重写结果、备份留在本机。"
           }</div>
         </div>
         <div class="modal-foot">

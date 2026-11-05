@@ -65,14 +65,19 @@ Every keystroke is saved to `AGENTS.raw.md`. The app parses it into modules,
 asks the configured model for each module that changed, and composes
 `AGENTS.md` from the rewrites of the enabled modules.
 
-A project uses the same two files under its own directory, plus a record of the
+A project uses the same two files in its own repository, plus a record of the
 decisions the team shares:
 
 ```
-<repo>/.agents/AGENTS.md                     committed, what agents in this repo read
-<repo>/.agents/configs/agentsmd/source.md    committed, your own words
-<repo>/.agents/configs/agentsmd/state.json   committed, the switches and options
+<repo>/AGENTS.md                              committed, what agents in this repo read
+<repo>/.agents/configs/agentsmd/source.md     committed, your own words
+<repo>/.agents/configs/agentsmd/state.json    committed, the switches and options
 ```
+
+The document sits at the repository root because that is where the format is
+defined and where every tool looks. A repository that already has one is adopted
+as it is: opening the project edits that file and never creates a second one
+beside it. A repository that keeps its document in `.agents/` keeps it there.
 
 `source.md` is deliberately not named `AGENTS.md`: agents look for that exact
 name, and a draft must never be read as instructions.
