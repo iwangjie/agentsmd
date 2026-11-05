@@ -40,6 +40,33 @@ func blockedEngine(t *testing.T, calls *int64) *engine.Gateway {
 	return gw
 }
 
+// flakyEngine answers the first n requests with an empty message, the way a
+// busy gateway does, and echoes the section afterwards.
+func flakyEngine(t *testing.T, calls *int64, empty int) *engine.Gateway {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n := atomic.AddInt64(calls, 1)
+		sent := body.Messages[len(body.Messages)-1].Content
+		_, section, _ := strings.Cut(sent, "\n---\n\n")
+		if int(n) <= empty {
+			section = ""
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"content": section}}},
+		})
+	}))
+	t.Cleanup(server.Close)
+	gw := engine.New(t.TempDir())
+	gw.BaseURL = server.URL
+	return gw
+}
+
 func newService(t *testing.T, doc string) *Service {
 	t.Helper()
 	dir := t.TempDir()

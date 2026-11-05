@@ -89,10 +89,11 @@ func TestFreshCloneAdoptsPublishedSections(t *testing.T) {
 		Version: 1,
 		Options: prompt.DefaultOptions(),
 		Sections: []store.Section{{
-			ID:         module.ID,
-			Title:      "Testing",
-			SourceHash: module.SourceHash,
-			Enabled:    true,
+			ID:            module.ID,
+			Title:         "Testing",
+			SourceHash:    module.SourceHash,
+			PublishedHash: prompt.Hash("- Run `bun test`."),
+			Enabled:       true,
 		}},
 	}
 	data, err := json.Marshal(manifest)
@@ -326,6 +327,27 @@ func TestSwitchesAreCommitted(t *testing.T) {
 	}
 }
 
+// publishTest compiles the document for real, which is the point at which the
+// team's record starts carrying published hashes. A conflict can only exist
+// between two published versions, so a test about conflicts needs a compile.
+func publishTest(t *testing.T, s *Service) {
+	t.Helper()
+	var calls int64
+	s.engine = blockedEngine(t, &calls)
+	s.mu.Lock()
+	s.model = "test"
+	s.mu.Unlock()
+	snap := s.Compile(t.Context())
+	if snap.Compiling {
+		t.Fatal("compile did not finish")
+	}
+	for _, m := range snap.Modules {
+		if prompt.Stale(m) {
+			t.Fatalf("section %q was not published", m.ID)
+		}
+	}
+}
+
 // readManifest is the test's own reader, so the assertion does not depend on
 // the store's account of what it just wrote.
 func readManifest(t *testing.T, root string) (store.Manifest, bool, error) {
@@ -343,7 +365,7 @@ func readManifest(t *testing.T, root string) (store.Manifest, bool, error) {
 func TestConflictingSectionIsOfferedBothVersions(t *testing.T) {
 	s, root := newProjectService(t)
 	s.SetRaw("## 测试\n- 用 `bun test`。\n\n## 发布\n- 手动发版。\n")
-	s.Apply()
+	publishTest(t, s)
 
 	// A teammate commits a different wording for the first section while this
 	// machine edits the same section.
@@ -355,6 +377,13 @@ func TestConflictingSectionIsOfferedBothVersions(t *testing.T) {
 - 手动发版。
 `)
 	s.SetRaw("## 测试\n- 用 `bun test`，每次提交前跑。\n\n## 发布\n- 手动发版。\n")
+	// SetRaw keeps the edit in memory; the disk holds it after the debounce.
+	s.mu.Lock()
+	if err := s.active.store.WriteRaw(s.active.raw); err != nil {
+		s.mu.Unlock()
+		t.Fatal(err)
+	}
+	s.mu.Unlock()
 
 	snap := s.Reload()
 	if len(snap.Conflicts) != 1 {
@@ -522,6 +551,138 @@ func TestLaunchRestoresTheLastScope(t *testing.T) {
 	}
 	if third.active.scope.Kind != "global" {
 		t.Fatalf("launched on %+v, want the global document", third.active.info)
+	}
+}
+
+// Adopting a repository's existing AGENTS.md must not present the author's own
+// words as the finished result: a section that was never compiled still needs
+// the model, even though the document on disk already holds its text.
+func TestAdoptedDocumentIsStillCompiled(t *testing.T) {
+	root := newProject(t)
+	source := "## 测试\n- 用 `bun test`。\n"
+	write(t, filepath.Join(root, "AGENTS.md"), source)
+
+	s := newService(t, "")
+	var calls int64
+	s.engine = blockedEngine(t, &calls)
+	s.mu.Lock()
+	s.model = "test"
+	s.mu.Unlock()
+	snap := s.OpenPath(root)
+
+	if snap.Compiled {
+		t.Fatalf("adopted text reported as compiled: %q", snap.Effective)
+	}
+	if len(snap.Conflicts) != 0 {
+		t.Fatalf("an uncompiled section reported as a conflict: %+v", snap.Conflicts)
+	}
+
+	s.Compile(t.Context())
+	if got := atomic.LoadInt64(&calls); got == 0 {
+		t.Fatal("the model was never asked to translate the adopted text")
+	}
+	snap = s.Snapshot()
+	if prompt.Stale(snap.Modules[0]) {
+		t.Fatalf("section still stale after compiling: %+v", snap.Modules[0])
+	}
+}
+
+// A section the team published is adopted as is, so a clone publishes the
+// reviewed text without spending a model call.
+func TestPublishedSectionIsAdoptedWithoutCallingTheModel(t *testing.T) {
+	root := newProject(t)
+	dir := filepath.Join(root, ".agents", "configs", "agentsmd")
+	source := "## 测试\n- 用 `bun test`。\n"
+	published := "## Testing\n- Run `bun test`.\n"
+	write(t, filepath.Join(root, "AGENTS.md"), published)
+	write(t, filepath.Join(dir, "source.md"), source)
+
+	module := prompt.Parse(source)[0]
+	manifest := store.Manifest{
+		Version: 1,
+		Options: prompt.DefaultOptions(),
+		Sections: []store.Section{{
+			ID:            module.ID,
+			Title:         "Testing",
+			SourceHash:    module.SourceHash,
+			PublishedHash: prompt.Hash("- Run `bun test`."),
+			Enabled:       true,
+		}},
+	}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "state.json"), string(data))
+
+	s := newService(t, "")
+	var calls int64
+	s.engine = blockedEngine(t, &calls)
+	s.mu.Lock()
+	s.model = "test"
+	s.mu.Unlock()
+	snap := s.OpenPath(root)
+
+	if !strings.Contains(snap.Effective, "Run `bun test`") {
+		t.Fatalf("published text not adopted: %q", snap.Effective)
+	}
+	if !snap.Compiled {
+		t.Fatal("a published section reported as uncompiled")
+	}
+	s.Compile(t.Context())
+	if got := atomic.LoadInt64(&calls); got != 0 {
+		t.Fatalf("a clone spent %d model calls", got)
+	}
+}
+
+// One translated section beside untouched ones is the mixed document this app
+// exists to prevent, so it is not reported as finished and the page compiles
+// the rest on launch.
+func TestOneTranslatedSectionIsNotFinished(t *testing.T) {
+	s, _ := newProjectService(t)
+	s.SetRaw("## 一\n- 第一条。\n\n## 二\n- 第二条。\n")
+
+	s.mu.Lock()
+	s.active.modules[0] = prompt.Organize(s.active.modules[0], "## One\n- First.\n")
+	s.active.applyCompiled()
+	compiled := s.active.compiledOK
+	s.mu.Unlock()
+
+	if compiled {
+		t.Fatal("a document with one translated section reported as finished")
+	}
+
+	snap := s.Snapshot()
+	if len(snap.Conflicts) != 0 {
+		t.Fatalf("conflicts = %+v", snap.Conflicts)
+	}
+	if !prompt.Stale(snap.Modules[1]) {
+		t.Fatal("the untouched section is not outstanding")
+	}
+}
+
+// A gateway that answers with nothing once is retried rather than reported as a
+// failure: one empty answer in a batch of sections must not leave the document
+// half translated.
+func TestEmptyAnswerIsRetried(t *testing.T) {
+	s, _ := newProjectService(t)
+	s.SetRaw("## 测试\n- 用 `bun test`。\n")
+
+	var calls int64
+	s.mu.Lock()
+	s.model = "test"
+	s.mu.Unlock()
+	s.engine = flakyEngine(t, &calls, 1)
+
+	snap := s.Compile(t.Context())
+	if snap.CompileNote != "" {
+		t.Fatalf("a retried section still failed: %q", snap.CompileNote)
+	}
+	if prompt.Stale(snap.Modules[0]) {
+		t.Fatal("the section was left untranslated")
+	}
+	if got := atomic.LoadInt64(&calls); got < 2 {
+		t.Fatalf("calls = %d, want a retry", got)
 	}
 }
 

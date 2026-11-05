@@ -631,18 +631,13 @@ func (s *Service) Compile(ctx context.Context) Snapshot {
 			defer func() { <-slots }()
 
 			message := instruction + "\n---\n\n" + prompt.Compose([]prompt.Module{m})
-			raw, err := s.engine.Chat(runCtx, model, message)
+			answer, err := s.ask(runCtx, model, message)
 			if err == nil {
-				answer := prompt.SanitizeOutput(raw)
-				if strings.TrimSpace(answer) == "" {
-					err = errors.New("模型返回了空内容")
-				} else {
-					d.cache.Put(cacheKey, answer)
-					mu.Lock()
-					answers[m.ID] = answer
-					mu.Unlock()
-					return
-				}
+				d.cache.Put(cacheKey, answer)
+				mu.Lock()
+				answers[m.ID] = answer
+				mu.Unlock()
+				return
 			}
 			mu.Lock()
 			if firstErr == nil && !errors.Is(err, context.Canceled) {
@@ -701,6 +696,30 @@ func (s *Service) Compile(ctx context.Context) Snapshot {
 		return s.Compile(context.Background())
 	}
 	return snap
+}
+
+// ask sends one section and returns the text to publish. A gateway under load
+// sometimes answers with nothing, which is not the same as a refusal: the
+// request is retried once before the section is reported as failed.
+func (s *Service) ask(ctx context.Context, model, message string) (string, error) {
+	const attempts = 2
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		raw, err := s.engine.Chat(ctx, model, message)
+		if err == nil {
+			answer := prompt.SanitizeOutput(raw)
+			if strings.TrimSpace(answer) != "" {
+				return answer, nil
+			}
+			lastErr = errors.New("模型没有返回内容")
+		} else {
+			lastErr = err
+			if ctx.Err() != nil {
+				return "", lastErr
+			}
+		}
+	}
+	return "", lastErr
 }
 
 // CancelCompile stops a compile in flight, for a quit or a reload.

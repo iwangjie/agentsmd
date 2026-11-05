@@ -229,9 +229,13 @@ func (d *doc) adoptManifest() {
 }
 
 // adoptFromDisk takes the text already in the compiled document for every
-// section whose own words did not move here. It is what makes a clone, or a
-// machine that has never seen this repository, start from the reviewed version
-// instead of asking the model to reproduce it.
+// section the team actually published at this exact source. It is what makes a
+// clone start from the reviewed version instead of asking the model to
+// reproduce it.
+//
+// A record without a published hash describes a source that was never
+// compiled: the document on disk then holds the author's own words, and
+// adopting them would present untranslated text as the finished result.
 func (d *doc) adoptFromDisk(byID map[string]store.Section) {
 	if strings.TrimSpace(d.disk) == "" {
 		return
@@ -242,23 +246,28 @@ func (d *doc) adoptFromDisk(byID map[string]store.Section) {
 	}
 	for i := range d.modules {
 		section, known := byID[d.modules[i].ID]
-		if !known || section.SourceHash != d.modules[i].SourceHash {
+		if !known || section.SourceHash != d.modules[i].SourceHash || section.PublishedHash == "" {
 			continue
 		}
 		was, ok := byTitle[strings.ToLower(strings.TrimSpace(section.Title))]
 		if !ok || strings.TrimSpace(was.Body) == "" {
 			continue
 		}
+		diskHash := prompt.Hash(strings.TrimSpace(was.Body))
+		if diskHash != section.PublishedHash {
+			continue
+		}
 		d.modules[i].Organized = strings.TrimSpace(was.Body)
 		d.modules[i].OrganizedHash = d.modules[i].SourceHash
 		d.modules[i].OrganizedTitle = was.Title
-		d.published[d.modules[i].ID] = prompt.Hash(strings.TrimSpace(was.Body))
+		d.published[d.modules[i].ID] = diskHash
 	}
 }
 
 // findConflicts reports sections that moved on both sides: the author edited
 // the section's words here, and the document on disk no longer holds the text
-// the team committed. A section only one side changed is not a conflict.
+// the team committed. A section only one side changed is not a conflict, and
+// neither is a section that was never published.
 func (d *doc) findConflicts(byID map[string]store.Section) {
 	if strings.TrimSpace(d.disk) == "" {
 		return
@@ -270,7 +279,7 @@ func (d *doc) findConflicts(byID map[string]store.Section) {
 	d.conflicts = nil
 	for i := range d.modules {
 		section, known := byID[d.modules[i].ID]
-		if !known || section.SourceHash == d.modules[i].SourceHash {
+		if !known || section.SourceHash == d.modules[i].SourceHash || section.PublishedHash == "" {
 			continue
 		}
 		was, ok := byTitle[strings.ToLower(strings.TrimSpace(section.Title))]
@@ -322,15 +331,27 @@ func (d *doc) inputs(m prompt.Module) string {
 // rewrote them, falling back to the author's own text section by section. A
 // module keeps its rewrite only while that rewrite was made from its current
 // text, so the right side always describes what is on the left.
+//
+// compiledOK is true only when every enabled section carries a rewrite made
+// from its current text. One translated section beside eight untouched ones is
+// exactly the mixed document this app exists to prevent, so it must not be
+// reported as finished.
 func (d *doc) applyCompiled() {
 	d.effective = prompt.Effective(d.modules)
 	d.compiledOK = false
+	any := false
+	missing := false
 	for _, m := range d.modules {
-		if m.Enabled && strings.TrimSpace(m.Organized) != "" && m.OrganizedHash == m.SourceHash && !prompt.Stale(m) {
-			d.compiledOK = true
+		if !m.Enabled || strings.TrimSpace(m.Body) == "" {
+			continue
+		}
+		any = true
+		if strings.TrimSpace(m.Organized) == "" || m.OrganizedHash != m.SourceHash || prompt.Stale(m) {
+			missing = true
 			break
 		}
 	}
+	d.compiledOK = any && !missing
 }
 
 // setRaw stores the author's text and re-parses it.
