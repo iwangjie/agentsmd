@@ -2,7 +2,7 @@
 // splits it into modules and keeps the compiled document on the right current
 // on its own. Nothing about models, prompts or transforms belongs on this
 // screen: a file that is verbose and unstructured is the expected input.
-import { Agents, events, type Module, type Snapshot } from "./mygo";
+import { Agents, events, type Module, type ScopeInfo, type Snapshot } from "./mygo";
 import { highlightMarkdown, renderMarkdown, renderMarked } from "./render";
 
 const $ = <T extends Element>(selector: string) => document.querySelector<T>(selector)!;
@@ -19,6 +19,8 @@ const icons = {
   pencil: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.2 2.4 13.6 4.8 5.8 12.6 2.6 13.4 3.4 10.2z"/></svg>`,
   trash: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 4.4h10.4M6.4 4.4V2.8h3.2v1.6M4.2 4.4l.7 8.8h6.2l.7-8.8"/></svg>`,
   lock: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3.4" y="7" width="9.2" height="6.2" rx="1.4"/><path d="M5.6 7V5.2a2.4 2.4 0 0 1 4.8 0V7"/></svg>`,
+  folder: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.8 4.4h4.2l1.4 1.6h6.8v6.4a1.4 1.4 0 0 1-1.4 1.4H3.2a1.4 1.4 0 0 1-1.4-1.4z"/><path d="M1.8 6h12.4"/></svg>`,
+  caret: `<svg class="scope-caret" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.4 8 10.4l4-4"/></svg>`,
 };
 
 type Pane = "both" | "raw" | "final";
@@ -32,6 +34,7 @@ interface UiState {
   diskChanged: boolean;
   scrollTo: string;
   settings: boolean;
+  scopeMenu: boolean;
   compiling: boolean;
   compileTimer: number | null;
 }
@@ -45,6 +48,7 @@ const state: UiState = {
   diskChanged: false,
   scrollTo: "",
   settings: false,
+  scopeMenu: false,
   compiling: false,
   compileTimer: null,
 };
@@ -60,7 +64,9 @@ function leftPane(snap: Snapshot): string {
       <span class="panel-title">源文件</span>
       <span class="badge">${snap.rawLines} 行</span>
       <span class="grow"></span>
-      <span class="panel-sub">随时可改，永远保留</span>
+      <span class="panel-sub">${
+        snap.scope.kind === "global" ? "随时可改，永远保留" : esc(snap.scope.name) + " · 团队共享"
+      }</span>
       <button class="linkish" id="show-raw" title="${state.pane === "raw" ? "并排显示" : "只看源文件"}">${
         state.pane === "raw" ? "并排" : "放大"
       }</button>
@@ -69,9 +75,11 @@ function leftPane(snap: Snapshot): string {
       <div class="editor-wrap">
         <div class="sel-band" id="sel-band" hidden></div>
         <pre class="highlight" id="highlight" aria-hidden="true">${painted.join("\n")}</pre>
-        <textarea class="editor" id="editor" spellcheck="false" placeholder="把你的全局规则都写在这里，可以很啰嗦。用 ## 分节，右边会自动整理。">${esc(
-          state.draft,
-        )}</textarea>
+        <textarea class="editor" id="editor" spellcheck="false" placeholder="${
+          snap.scope.kind === "global"
+            ? "把你的全局规则都写在这里，可以很啰嗦。用 ## 分节，右边会自动整理。"
+            : "写这个项目自己的规则：构建、测试、约定。全局规则留在“全局”里，不必重复。"
+        }">${esc(state.draft)}</textarea>
       </div>
     </div>`;
 }
@@ -141,6 +149,11 @@ function finalPane(snap: Snapshot): string {
       }
       <span class="grow"></span>
       <span class="panel-sub">${fmtNumber(snap.chars)} 字</span>
+      ${
+        snap.merged
+          ? `<button class="linkish" id="show-merged" title="agent 在这个项目里实际读到的全部内容">合并预览</button>`
+          : ""
+      }
       <button class="linkish" id="show-final" title="${state.pane === "final" ? "并排显示" : "只看结果"}">${
         state.pane === "final" ? "并排" : "放大"
       }</button>
@@ -264,8 +277,6 @@ function refresh(snap: Snapshot): void {
 }
 
 function titlebar(snap: Snapshot): string {
-  const modelName = snap.models.find((m) => m.id === snap.model)?.name ?? snap.model;
-  void modelName;
   return `<header class="titlebar">
       <div class="brand">
         <span class="brand-mark">
@@ -276,11 +287,10 @@ function titlebar(snap: Snapshot): string {
         </span>
         <span class="brand-name">AgentsMD</span>
       </div>
-      <button class="path" id="reveal" title="在访达中显示 AGENTS.md">
-        ${icons.doc}<span>${esc(snap.displayPath)}</span>
-      </button>
+      ${scopeButton(snap)}
       <span class="titlebar-spacer"></span>
       <div class="toolbar">
+        <button class="btn ghost icon-only" id="open-project" title="打开项目（⌘O）">${icons.folder}</button>
         <button class="btn ghost icon-only" id="reload" title="重新读取磁盘（⌘R）">${icons.refresh}</button>
         <button class="btn ghost icon-only" id="backups" title="历史备份">${icons.clock}</button>
         <button class="btn ghost icon-only" id="settings" title="设置（⌘,）">${icons.gear}</button>
@@ -289,6 +299,58 @@ function titlebar(snap: Snapshot): string {
         </span>
       </div>
     </header>`;
+}
+
+/** scopeButton is the document the window is showing, and the way to another.
+ * A project shows its folder name so two checkouts of one repository are told
+ * apart at a glance. */
+function scopeButton(snap: Snapshot): string {
+  const current = snap.scope;
+  const here = (s: ScopeInfo) => s.kind === current.kind && s.id === current.id;
+  return `<div class="scope ${state.scopeMenu ? "open" : ""}">
+      <button class="path" id="scope-toggle" title="${esc(current.displayPath)}">
+        ${icons.doc}<span class="scope-name">${
+          current.kind === "global" ? "全局" : esc(current.name)
+        }</span>${icons.caret}
+      </button>
+      ${
+        state.scopeMenu
+          ? `<div class="scope-menu">
+        ${snap.scopes
+          .map(
+            (s) => `<button class="scope-item ${here(s) ? "active" : ""}" data-scope="${esc(
+              s.kind,
+            )}" data-scope-id="${esc(s.id)}" data-scope-root="${esc(s.root)}">
+              <span class="scope-name">${s.kind === "global" ? "全局" : esc(s.name)}</span>
+              <span class="scope-path">${esc(shortPath(s.displayPath))}</span>
+            </button>`,
+          )
+          .join("")}
+        <div class="scope-rule"></div>
+        <button class="scope-item" id="scope-open">
+          <span class="scope-name">${icons.folder}打开项目…</span>
+        </button>
+        ${
+          current.kind === "project"
+            ? `<button class="scope-item quiet" data-forget="${esc(current.id)}">从列表移除</button>`
+            : ""
+        }
+      </div>`
+          : ""
+      }
+    </div>`;
+}
+
+/** shortPath keeps the end of a path, where the folder that names the document
+ * is, and shortens the home directory the way a developer reads it. */
+function shortPath(path: string): string {
+  const home = "/Users/";
+  const cut = path.startsWith(home) ? path.indexOf("/", home.length) : -1;
+  return cut > 0 ? "~" + path.slice(cut) : path;
+}
+
+function fileName(path: string): string {
+  return path.slice(path.lastIndexOf("/") + 1);
 }
 
 function sidebar(snap: Snapshot): string {
@@ -333,8 +395,24 @@ function sidebar(snap: Snapshot): string {
 }
 
 function banner(snap: Snapshot): string {
-  const gatewayOk = snap.gateway.reachable;
-  if (!gatewayOk) {
+  // A project document lives in git, so its files move under the app: a branch
+  // switch, a rebase, or a teammate's editor. Those come first, because they
+  // decide whether anything may be written at all.
+  if (snap.conflicts.length) {
+    const first = snap.conflicts[0]!;
+    const more = snap.conflicts.length > 1 ? ` 等 ${snap.conflicts.length} 处` : "";
+    return `<div class="banner warn">${icons.alert}<span>「${esc(
+      first.title || "前言",
+    )}」${more}在你编辑期间被别人改过。<button class="linkish" data-conflict="${esc(
+      first.id,
+    )}">逐处处理</button></span></div>`;
+  }
+  if (snap.foreign) {
+    return `<div class="banner warn">${icons.alert}<span>${esc(
+      fileName(snap.displayPath),
+    )}在应用外被改动（切换分支或队友提交），未覆盖。<button class="linkish" id="status-reload">重新读取</button></span></div>`;
+  }
+  if (!snap.gateway.reachable) {
     return `<div class="banner warn">${icons.alert}<span>模型服务未连接（${esc(
       snap.gateway.baseURL,
     )}），现在只按原文整理。<button class="linkish" id="retry-gateway">重试</button></span></div>`;
@@ -354,15 +432,26 @@ function statusbar(snap: Snapshot): string {
 function statusInner(snap: Snapshot): string {
   const gatewayOk = snap.gateway.reachable;
   const modelName = snap.models.find((m) => m.id === snap.model)?.name ?? snap.model;
+  const same = (a: string, b: string) => a.replace(/\s+/g, "") === b.replace(/\s+/g, "");
   return `
       ${
         snap.message
           ? `<span class="status-msg ${esc(snap.messageKind)}"><span class="dot"></span>${esc(snap.message)}</span>`
-          : state.diskChanged
-            ? `<span class="status-msg warning"><span class="dot"></span>AGENTS.md 被其他程序修改<button class="linkish" id="status-reload">重新读取</button></span>`
-            : `<span class="status-msg"><span class="dot"></span>${snap.dirty ? "尚未写入 AGENTS.md" : "已与磁盘同步"}</span>`
+          : snap.rawStale
+            ? `<span class="status-msg warning"><span class="dot"></span>源文件在应用外被改动<button class="linkish" id="status-reload">重新读取</button></span>`
+            : state.diskChanged
+              ? `<span class="status-msg warning"><span class="dot"></span>${esc(
+                  fileName(snap.displayPath),
+                )}被其他程序修改<button class="linkish" id="status-reload">重新读取</button></span>`
+              : `<span class="status-msg"><span class="dot"></span>${
+                  same(snap.effective, snap.disk) ? "已与磁盘同步" : "尚未写入 " + fileName(snap.displayPath)
+                }</span>`
       }
       <span class="status-spacer"></span>
+      <span class="status-stat" title="${esc(snap.scope.displayPath)}">${
+        snap.scope.kind === "global" ? "全局" : esc(snap.scope.name)
+      }</span>
+      <span class="status-sep"></span>
       <span class="status-stat">${snap.diskLines} → ${snap.resultLines} 行</span>
       <span class="status-stat">${fmtNumber(snap.diskChars)} → ${fmtNumber(snap.chars)} 字</span>
       <span class="status-stat ${
@@ -574,6 +663,44 @@ function wire(): void {
     if (!target) return;
     const route = (selector: string) => target.closest<HTMLElement>(selector);
 
+    if (route("#scope-toggle")) {
+      state.scopeMenu = !state.scopeMenu;
+      render();
+      return;
+    }
+    const scopeItem = route("[data-scope]");
+    if (scopeItem) {
+      state.scopeMenu = false;
+      state.selected = "";
+      const kind = scopeItem.dataset.scope;
+      const id = scopeItem.dataset.scopeId ?? "";
+      const root = scopeItem.dataset.scopeRoot ?? "";
+      apply(kind === "global" ? await Agents.useGlobal() : await Agents.openPath(root || id), {
+        replaceDraft: true,
+      });
+      return;
+    }
+    if (route("#scope-open") || route("#open-project")) {
+      state.scopeMenu = false;
+      apply(await Agents.openProject(), { replaceDraft: true });
+      return;
+    }
+    const forget = route("[data-forget]");
+    if (forget) {
+      state.scopeMenu = false;
+      apply(await Agents.forget(forget.dataset.forget!));
+      return;
+    }
+    const conflict = route("[data-conflict]");
+    if (conflict) {
+      state.scopeMenu = false;
+      showConflict(conflict.dataset.conflict!);
+      return;
+    }
+    if (route("#show-merged")) {
+      showMerged();
+      return;
+    }
     if (route("#reveal")) return void Agents.reveal();
     if (route("#backups")) return void showBackups();
     if (route("#reload")) return void reload();
@@ -653,6 +780,11 @@ function wire(): void {
       state.selected = row.dataset.id!;
       state.scrollTo = row.dataset.id!;
       if (state.pane === "final") state.pane = "both";
+      render();
+      return;
+    }
+    if (state.scopeMenu && !route(".scope")) {
+      state.scopeMenu = false;
       render();
     }
   });
@@ -779,14 +911,24 @@ function showSettings(snap: Snapshot): void {
 
           <div class="setting-group">文件</div>
           <div class="setting-row">
+            <span class="setting-label">范围</span>
+            <code class="setting-value">${
+              snap.scope.kind === "global" ? "全局（每个项目共享）" : esc(snap.scope.root)
+            }</code>
+          </div>
+          <div class="setting-row">
             <span class="setting-label">原文</span>
-            <code class="setting-value">AGENTS.raw.md</code>
+            <code class="setting-value">${esc(snap.scope.rawPath)}</code>
           </div>
           <div class="setting-row">
             <span class="setting-label">生效</span>
-            <code class="setting-value">AGENTS.md</code>
+            <code class="setting-value">${esc(snap.scope.path)}</code>
           </div>
-          <div class="setting-note">原文永远保留；AGENTS.md 是整理后被 agent 读取的版本，每次写入前都会自动备份。</div>
+          <div class="setting-note">${
+            snap.scope.kind === "global"
+              ? "原文永远保留；AGENTS.md 是整理后被 agent 读取的版本，每次写入前都会自动备份。"
+              : "两个文件和决定记录都跟着仓库走，团队共享；重写结果、备份留在本机。应用不会写入 git 之外没见过的改动。"
+          }</div>
         </div>
         <div class="modal-foot">
           <button class="btn" data-folder>备份文件夹</button>
@@ -839,7 +981,7 @@ function confirmDiscard(): Promise<boolean> {
       <div class="modal-backdrop" data-backdrop>
         <div class="modal narrow">
           <div class="modal-head">放弃未写入的修改？</div>
-          <div class="modal-body">重新读取会丢弃左边尚未保存的编辑。AGENTS.md 与 AGENTS.raw.md 都不会被改动。</div>
+          <div class="modal-body">重新读取会丢弃左边尚未保存的编辑。磁盘上的文件都不会被改动。</div>
           <div class="modal-foot">
             <button class="btn" data-cancel>取消</button>
             <button class="btn primary" data-ok>重新读取</button>
@@ -923,6 +1065,96 @@ function promptName(initial: string, done: (name: string) => void): void {
   });
 }
 
+/** showConflict settles one section whose text changed both here and on disk.
+ * Both versions sit side by side, because the choice is about wording, not
+ * about which file wins: the repository's version may be the better sentence
+ * even when this machine edited later. */
+function showConflict(id: string): void {
+  const root = document.getElementById("modal-root");
+  const snap = state.snapshot;
+  const one = snap?.conflicts.find((c) => c.id === id);
+  if (!root || !snap || !one) return;
+  const left = snap.conflicts.filter((c) => c.id !== id).length;
+
+  root.innerHTML = `
+    <div class="modal-backdrop" data-backdrop>
+      <div class="modal wide">
+        <div class="modal-head">「${esc(one.title || "前言")}」${
+          left ? `（还有 ${left} 处）` : ""
+        }</div>
+        <div class="modal-body">
+          <div class="conflict-grid">
+            <div class="conflict-side">
+              <div class="conflict-label">仓库里的版本</div>
+              <pre class="conflict-text">${esc(one.disk)}</pre>
+            </div>
+            <div class="conflict-side">
+              <div class="conflict-label">你这一版</div>
+              <pre class="conflict-text">${esc(one.mine)}</pre>
+            </div>
+          </div>
+          <div class="setting-note">两边都改过这一节。选一边写回 ${esc(
+            fileName(snap.displayPath),
+          )}，另一边的内容会留在 git 历史里。</div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn" data-cancel>稍后</button>
+          <button class="btn" data-choice="disk">用仓库版本</button>
+          <button class="btn primary" data-choice="mine">用我的版本</button>
+        </div>
+      </div>
+    </div>`;
+
+  const close = () => closeModal();
+  root.querySelector("[data-cancel]")?.addEventListener("click", close);
+  root.querySelector("[data-backdrop]")?.addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) close();
+  });
+  root.querySelectorAll<HTMLElement>("[data-choice]").forEach((el) => {
+    el.addEventListener("click", async () => {
+      const next = await Agents.resolveConflict(id, el.dataset.choice!);
+      apply(next, { replaceDraft: true });
+      const rest = next.conflicts.filter((c) => c.id !== id);
+      if (rest.length) showConflict(rest[0]!.id);
+      else close();
+    });
+  });
+}
+
+/** showMerged is the preview of what an agent in this repository reads: the
+ * global document, then the project's own. It is read-only because the merge
+ * belongs to the agent; the app only says what it will see. */
+function showMerged(): void {
+  const root = document.getElementById("modal-root");
+  const snap = state.snapshot;
+  if (!root || !snap) return;
+
+  root.innerHTML = `
+    <div class="modal-backdrop" data-backdrop>
+      <div class="modal wide">
+        <div class="modal-head">合并预览 · agent 实际读到的内容</div>
+        <div class="modal-body">
+          <div class="merged-note">
+            <span class="merged-tag">全局</span>先读，<span class="merged-tag">${esc(
+              snap.scope.name,
+            )}</span>后读；冲突时更近的一层生效。
+          </div>
+          <div class="read preview markdown-body merged-body">${renderMarkdown(snap.merged)}</div>
+          <div class="setting-note">这里只是预览。两个文件各自独立，应用不会把合并结果写进其中任何一个。</div>
+        </div>
+        <div class="modal-foot">
+          <button class="btn primary" data-cancel>完成</button>
+        </div>
+      </div>
+    </div>`;
+
+  const close = () => closeModal();
+  root.querySelector("[data-cancel]")?.addEventListener("click", close);
+  root.querySelector("[data-backdrop]")?.addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) close();
+  });
+}
+
 function showBackups(): void {
   const root = document.getElementById("modal-root");
   const snap = state.snapshot;
@@ -986,6 +1218,9 @@ function bindShortcuts(): void {
     } else if (key === "r") {
       e.preventDefault();
       void reload();
+    } else if (key === "o") {
+      e.preventDefault();
+      void openProject();
     } else if (key === ",") {
       e.preventDefault();
       state.settings = !state.settings;
@@ -995,14 +1230,30 @@ function bindShortcuts(): void {
   });
 }
 
-// Coming back to the app is the moment to notice a file edited elsewhere.
+async function openProject(): Promise<void> {
+  state.scopeMenu = false;
+  apply(await Agents.openProject(), { replaceDraft: true });
+}
+
+// Coming back to the app is the moment to notice a file edited elsewhere. In a
+// project that includes the source text, which a teammate may have changed.
 events.focused.on(() => {
   void (async () => {
     const changed = await Agents.diskChanged().catch(() => false);
     if (changed) {
       state.diskChanged = true;
-      render();
     }
+    const next = await Agents.snapshot().catch(() => null);
+    if (next) apply(next);
+    else if (changed) render();
+  })();
+});
+
+// A folder opened from the menu or the command line switches the document
+// before the page knows about it, so the page reads the new snapshot.
+events.scope.on(() => {
+  void (async () => {
+    apply(await Agents.snapshot(), { replaceDraft: true });
   })();
 });
 

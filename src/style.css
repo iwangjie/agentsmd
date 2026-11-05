@@ -207,6 +207,175 @@ button {
   flex: 1;
 }
 
+/* ---------- scope ---------- */
+
+.scope {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  max-width: 320px;
+}
+.scope .path {
+  --app-region: no-drag;
+  gap: 6px;
+  padding: 0 7px 0 9px;
+}
+.scope .path .scope-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.scope .path svg.scope-caret {
+  width: 9px;
+  height: 9px;
+  opacity: 0.45;
+  margin-left: 1px;
+}
+.scope.open .path {
+  color: var(--text);
+  border-color: var(--border-strong);
+  background: var(--surface);
+}
+.scope-menu {
+  position: absolute;
+  top: 32px;
+  left: 0;
+  z-index: 30;
+  width: 300px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  box-shadow: var(--shadow), 0 18px 44px rgba(10, 12, 18, 0.16);
+}
+.scope-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  width: 100%;
+  padding: 6px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+  color: var(--text);
+  font-size: 12px;
+  transition: background 0.1s;
+}
+.scope-item:hover {
+  background: var(--surface-2);
+}
+.scope-item.active {
+  background: var(--surface-3);
+}
+.scope-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.scope-item.active .scope-name {
+  font-weight: 600;
+}
+.scope-item.active .scope-name::after {
+  content: "";
+  width: 11px;
+  height: 6px;
+  margin-left: auto;
+  margin-right: 2px;
+  border-left: 1.6px solid var(--accent);
+  border-bottom: 1.6px solid var(--accent);
+  transform: rotate(-45deg) translateY(-2px);
+}
+.scope-item svg {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  color: var(--text-3);
+}
+.scope-path {
+  display: block;
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.35;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.scope-rule {
+  height: 1px;
+  margin: 4px 4px;
+  background: var(--border);
+}
+.scope-item.quiet {
+  color: var(--text-2);
+  font-size: 11px;
+  padding: 5px 9px;
+}
+.scope-item.quiet:hover {
+  color: var(--err);
+}
+
+/* ---------- conflicts ---------- */
+
+.modal.wide {
+  width: 640px;
+}
+.conflict-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.conflict-side {
+  min-width: 0;
+}
+.conflict-label {
+  margin-bottom: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.conflict-text {
+  margin: 0;
+  padding: 9px 10px;
+  max-height: 240px;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text);
+}
+.merged-note {
+  margin-bottom: 8px;
+  font-size: 11.5px;
+}
+.merged-tag {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+.merged-body {
+  max-height: 46vh;
+  overflow: auto;
+  padding: 12px 14px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
 .toolbar {
   display: flex;
   align-items: center;

@@ -5,6 +5,9 @@ node_modules/
 mygo_windows_*.syso
 
 # Local agent skills and editor/Tooling state
-/.agents/
+/.agents/*
+!/.agents/AGENTS.md
+!/.agents/configs/
+!/.agents/configs/**
 .DS_Store
 *.log

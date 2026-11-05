@@ -1,10 +1,13 @@
 # AgentsMD
 
-A macOS app for the one file every coding agent reads: `~/.agents/AGENTS.md`.
+A macOS app for the one file every coding agent reads: `AGENTS.md`.
 
 You keep writing in your own words, in your own language. AgentsMD organizes
 that text into the document agents actually read — translated, de-duplicated,
 compressed to the rules that matter — while your original stays untouched.
+
+It keeps two scopes: your global `~/.agents/AGENTS.md`, and one document per
+project in `<repo>/.agents/AGENTS.md`.
 
 ![AgentsMD: the source file on the left, the organized document on the right](docs/screenshot.png)
 
@@ -41,6 +44,15 @@ from it.
 - **Your file survives.** Writes are atomic with a verified read-back, every
   write backs up the previous version first, and the raw file has a mirror that
   restores it after a crash.
+- **Global and project documents.** Switch with the path button in the title
+  bar or open a folder with `⌘O` (or `agentsmd ~/code/app`). A project keeps its
+  text and decisions in the repository, so a teammate who clones it publishes
+  the same document without spending a model call.
+- **What the agent will see.** A project's preview merges the global document
+  with the project's own, in the order an agent reads them.
+- **Never fights git.** A project's `AGENTS.md` is committed, so a branch
+  switch or a teammate's commit makes the app stop instead of overwriting it.
+  Sections edited on both sides are offered side by side.
 
 ## How it works
 
@@ -53,8 +65,22 @@ Every keystroke is saved to `AGENTS.raw.md`. The app parses it into modules,
 asks the configured model for each module that changed, and composes
 `AGENTS.md` from the rewrites of the enabled modules.
 
-Rewrites, module switches, options and backups live in
-`~/Library/Application Support/AgentsMD/`.
+A project uses the same two files under its own directory, plus a record of the
+decisions the team shares:
+
+```
+<repo>/.agents/AGENTS.md                     committed, what agents in this repo read
+<repo>/.agents/configs/agentsmd/source.md    committed, your own words
+<repo>/.agents/configs/agentsmd/state.json   committed, the switches and options
+```
+
+`source.md` is deliberately not named `AGENTS.md`: agents look for that exact
+name, and a draft must never be read as instructions.
+
+Rewrites, backups and crash mirrors stay on this machine, in
+`~/Library/Application Support/AgentsMD/`, one folder per project. Projects are
+identified by their git `origin` URL, so moving or re-cloning a checkout keeps
+its history.
 
 ## The model gateway
 
@@ -109,11 +135,13 @@ bun run generate     # regenerate the typed Go↔TS bindings
 
 ```
 main.go                 app window, menu, single-instance lock
-internal/desk/          the service the UI calls: parse, compile, persist
+internal/desk/          the service the UI calls: scopes, parse, compile, persist
+internal/desk/doc.go    one document: its text, switches, rewrites and conflicts
 internal/prompt/        markdown parsing, composition, rewrite instructions
+internal/project/       repository root, stable project identity
 internal/engine/        OpenAI-compatible chat client
-internal/store/         atomic files, backups, rewrite cache, app state
-src/main.ts             the whole UI: two panes, sidebar, settings
+internal/store/         atomic files, backups, rewrite cache, app state, manifest
+src/main.ts             the whole UI: two panes, sidebar, scope switcher, settings
 src/render.ts           markdown rendering and source highlighting
 src/style.css           light and dark themes
 ```
@@ -129,7 +157,10 @@ Issues and pull requests are welcome. Before opening a PR:
 bun run typecheck && go vet ./... && go test ./internal/...
 ```
 
-Keep the source file sacred: anything that rewrites `AGENTS.raw.md` is a bug.
+Keep the source file sacred: anything that rewrites `AGENTS.raw.md` or a
+project's `source.md` is a bug. And keep the app out of the way of git: a
+project's files belong to the team, so a write the app did not originate is
+never overwritten silently.
 
 ## License
 

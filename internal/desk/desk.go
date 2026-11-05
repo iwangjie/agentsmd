@@ -1,8 +1,8 @@
-// Package desk is the app's state. It keeps two documents: the author's own
-// text in AGENTS.raw.md, which it never rewrites, and the compiled document in
-// AGENTS.md, which agents read. The compilation turns the raw text into
-// modules and rewrites them per the settings and an optional instruction,
-// without the author having to care how.
+// Package desk is the app's state. It keeps, for each scope, the author's own
+// text and the compiled document agents read: the global file in ~/.agents and
+// one file per repository. The compilation turns the raw text into modules and
+// rewrites them per the settings and an optional instruction, without the
+// author having to care how.
 package desk
 
 import (
@@ -14,12 +14,45 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/egoist/mygo"
-
 	"agentsmd/internal/engine"
+	"agentsmd/internal/project"
 	"agentsmd/internal/prompt"
 	"agentsmd/internal/store"
+
+	"github.com/egoist/mygo"
 )
+
+// ScopeInfo names one document the app keeps: where it lives, how it is shown,
+// and the identifier a project is remembered by.
+type ScopeInfo struct {
+	// Kind is "global" or "project".
+	Kind string `json:"kind"`
+	// ID is the project's stable identity, empty for the global document.
+	ID string `json:"id"`
+	// Name is the folder name of the project, or "全局" for the global file.
+	Name string `json:"name"`
+	// Root is the repository root of the project, empty for the global file.
+	Root string `json:"root"`
+	// Path and RawPath are the compiled document and the text it comes from.
+	Path    string `json:"path"`
+	RawPath string `json:"rawPath"`
+	// DisplayPath is Path with the home directory shortened to ~.
+	DisplayPath string `json:"displayPath"`
+}
+
+// Conflict is one section a teammate changed on disk while this machine also
+// had unsaved work for it. Both versions are shown, and the author picks.
+type Conflict struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+	// Heading is the heading the section carries in the file on disk, which is
+	// what a decision has to replace.
+	Heading string `json:"heading"`
+	// Mine is what this machine would publish; Disk is what the repository
+	// holds now.
+	Mine string `json:"mine"`
+	Disk string `json:"disk"`
+}
 
 // Snapshot is everything the page draws. Bound methods return it whole, so the
 // page keeps no copy of a fact the app owns.
@@ -28,6 +61,11 @@ type Snapshot struct {
 	RawPath     string `json:"rawPath"`
 	DisplayPath string `json:"displayPath"`
 	Exists      bool   `json:"exists"`
+
+	// Scope is the document on screen; Scopes are the ones the app can switch
+	// to, global first.
+	Scope  ScopeInfo   `json:"scope"`
+	Scopes []ScopeInfo `json:"scopes"`
 
 	// Raw is the author's own text. The page edits this, and nothing
 	// rewrites it.
@@ -39,8 +77,11 @@ type Snapshot struct {
 	// Effective is the document agents read: the enabled modules as the model
 	// last rewrote them.
 	Effective string `json:"effective"`
-	// Disk is AGENTS.md as it is now.
+	// Disk is the compiled document as it is now.
 	Disk string `json:"disk"`
+	// Merged is what a project's agents see: the global document followed by
+	// the project's own. It is empty for the global scope.
+	Merged string `json:"merged"`
 
 	Options prompt.Options `json:"options"`
 	Want    string         `json:"want"`
@@ -56,6 +97,13 @@ type Snapshot struct {
 	CompileNote string `json:"compileNote"`
 
 	Dirty bool `json:"dirty"`
+	// RawStale is true when the source file changed on disk under us: the
+	// page offers to reload instead of saving over a teammate's edit.
+	RawStale bool `json:"rawStale"`
+	// Foreign is true when the compiled file changed outside the app, so the
+	// next write would clobber it.
+	Foreign   bool       `json:"foreign"`
+	Conflicts []Conflict `json:"conflicts"`
 
 	Backups    []store.Backup `json:"backups"`
 	LastBackup string         `json:"lastBackup"`
@@ -77,60 +125,92 @@ type Snapshot struct {
 // to reload a file that changed outside the app.
 var Focus = mygo.NewEvent[bool]("focused")
 
+// Scope is emitted when the window was asked to show another document from
+// outside the page, such as a folder on the command line or the file menu. The
+// page answers by reading the snapshot.
+var Scope = mygo.NewEvent[bool]("scope")
+
+// Announce tells the window that another document was chosen for it.
+func Announce(win *mygo.Window) {
+	if win != nil {
+		_ = Scope.Emit(win, true)
+	}
+}
+
 // Service is the bound side of the app.
 type Service struct {
 	mu       sync.Mutex
-	store    *store.Store
-	cache    *store.Cache
-	engine   *engine.Gateway
 	stateDir string
 	win      *mygo.Window
 
-	raw        string
-	disk       string
-	fileExists bool
-	modules    []prompt.Module
-	options    prompt.Options
-	model      string
-	want       string
+	engine *engine.Gateway
+	model  string
 
 	models  []engine.Model
 	gateway engine.Status
 
-	// compiling guards one pass at a time; queued asks for another pass once
-	// it ends.
-	compiling bool
-	queued    bool
-	cancel    context.CancelFunc
-
-	compiledOK  bool
-	effective   string
-	compileNote string
-	busy        bool
-	message     string
-	messageKind string
-	lastBackup  string
+	settings store.Settings
+	global   *doc
+	projects map[string]*doc
+	active   *doc
 }
 
-// New opens the store at the user's global AGENTS.md.
+// New opens the store at the user's global AGENTS.md and loads the scopes it
+// remembers.
 func New(agentsPath, stateDir string) (*Service, error) {
 	st, err := store.New(agentsPath, stateDir)
 	if err != nil {
 		return nil, err
 	}
-	s := &Service{store: st, cache: st.Cache(), engine: engine.New(stateDir), stateDir: stateDir}
-	saved := st.LoadState()
-	s.options = saved.Options
-	s.want = saved.Want
-	s.model = saved.Model
+	gw := engine.New(stateDir)
+	s := &Service{
+		stateDir: stateDir,
+		engine:   gw,
+		global:   newDoc(st, prompt.GlobalScope()),
+		projects: map[string]*doc{},
+	}
+	s.settings = st.LoadSettings()
+	s.model = s.settings.Model
 	if s.model == "" {
-		s.model = s.engine.Model
+		s.model = gw.Model
 	}
 	if s.model != "" {
-		s.engine.Choose(stateDir, s.model)
+		gw.Choose(stateDir, s.model)
 	}
-	s.load()
+	s.loadGlobal()
+	s.active = s.global
+	for _, recent := range s.settings.Recent {
+		s.openRecorded(recent)
+	}
 	return s, nil
+}
+
+func (s *Service) loadGlobal() {
+	s.global.load()
+}
+
+// openRecorded reopens a project the app used before, without failing the
+// launch when the folder is gone: a deleted checkout is a stale entry, not an
+// error.
+func (s *Service) openRecorded(recent store.Recent) {
+	dir, err := project.Find(recent.Root)
+	if err != nil || dir.ID != recent.ID {
+		s.settings.Recent = withoutRecent(s.settings.Recent, recent.ID)
+		return
+	}
+	st, err := store.NewProject(dir.Root, s.scopeStateDir(dir.ID))
+	if err != nil {
+		return
+	}
+	d := newDoc(st, projectScope(dir))
+	d.load()
+	s.projects[dir.ID] = d
+}
+
+// scopeStateDir keeps one project's rewrites, backups and recovery copy in a
+// folder of its own, named by the project's stable identity.
+func (s *Service) scopeStateDir(id string) string {
+	return filepath.Join(s.stateDir, "scopes", id)
 }
 
 // Attach gives the service the window it publishes events to. It is a package
@@ -149,89 +229,312 @@ func Attach(s *Service, win *mygo.Window) {
 	})
 }
 
-// load reads both files and re-joins the modules the author switched off,
-// which the compiled document no longer holds.
-func (s *Service) load() {
-	s.recover()
-	raw, _, err := s.store.ReadRaw()
-	if err != nil {
-		raw = ""
-		s.setMessage("无法读取 AGENTS.raw.md："+err.Error(), "error")
-	}
-	disk, exists, err := s.store.ReadSource()
-	if err != nil {
-		s.setMessage("无法读取 AGENTS.md："+err.Error(), "error")
-	}
-	s.raw, s.disk, s.fileExists = raw, disk, exists
+// UseGlobal switches the screen to the global document.
+func (s *Service) UseGlobal() Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.switchTo(s.global)
+	return s.snapshot()
+}
 
-	saved := s.store.LoadState()
-	rewrites := map[string]prompt.Module{}
-	for _, m := range saved.Organized {
-		rewrites[m.ID] = m
+// OpenPath switches to the project that holds path, adding it to the remembered
+// ones. The path may be a subdirectory: the repository root owns the document.
+func (s *Service) OpenPath(path string) Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir, err := project.Find(path)
+	if err != nil {
+		s.active.setMessage("打开失败："+err.Error(), "error")
+		return s.snapshot()
 	}
-	modules := prompt.Parse(raw)
-	present := map[string]bool{}
-	for i := range modules {
-		present[modules[i].ID] = true
-		if was, ok := rewrites[modules[i].ID]; ok && was.OrganizedHash == modules[i].SourceHash {
-			modules[i].Organized = was.Organized
-			modules[i].OrganizedHash = was.OrganizedHash
-			modules[i].OrganizedTitle = was.OrganizedTitle
+	s.openProjectLocked(dir)
+	return s.snapshot()
+}
+
+// OpenProject asks for a folder and switches to it.
+func (s *Service) OpenProject() Snapshot {
+	paths, err := s.pickFolder()
+	if err != nil {
+		s.mu.Lock()
+		s.active.setMessage("无法打开文件夹选择器："+err.Error(), "error")
+		snap := s.snapshot()
+		s.mu.Unlock()
+		return snap
+	}
+	if len(paths) == 0 {
+		s.mu.Lock()
+		snap := s.snapshot()
+		s.mu.Unlock()
+		return snap
+	}
+	return s.OpenPath(paths[0])
+}
+
+func (s *Service) openProjectLocked(dir project.Dir) {
+	if d, ok := s.projects[dir.ID]; ok {
+		if d.store.RawPath == filepath.Join(dir.Root, filepath.FromSlash(store.ProjectConfigDir), "source.md") {
+			s.remember(dir)
+			s.switchTo(d)
+			return
+		}
+		// Same repository identity, different checkout: reopen at the new path
+		// so the window edits the files that exist.
+		delete(s.projects, dir.ID)
+	}
+	st, err := store.NewProject(dir.Root, s.scopeStateDir(dir.ID))
+	if err != nil {
+		s.active.setMessage("打开失败："+err.Error(), "error")
+		return
+	}
+	d := newDoc(st, projectScope(dir))
+	d.load()
+	s.projects[dir.ID] = d
+	s.remember(dir)
+	s.switchTo(d)
+}
+
+// remember keeps the project in the list the app offers next launch.
+func (s *Service) remember(dir project.Dir) {
+	s.settings.Recent = append([]store.Recent{{ID: dir.ID, Root: dir.Root, Name: dir.Name}},
+		withoutRecent(s.settings.Recent, dir.ID)...)
+	if len(s.settings.Recent) > 8 {
+		s.settings.Recent = s.settings.Recent[:8]
+	}
+	s.global.store.SaveSettings(s.settings)
+}
+
+// Forget drops a project from the list. Its files stay where they are.
+func (s *Service) Forget(id string) Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d, ok := s.projects[id]; ok && d == s.active {
+		s.switchTo(s.global)
+	}
+	delete(s.projects, id)
+	s.settings.Recent = withoutRecent(s.settings.Recent, id)
+	s.global.store.SaveSettings(s.settings)
+	return s.snapshot()
+}
+
+// switchTo points the window at another document, stopping the compile it
+// leaves behind: one document compiles at a time, and the one on screen owns
+// the model.
+func (s *Service) switchTo(d *doc) {
+	if s.active != nil {
+		s.active.stopCompile()
+	}
+	s.active = d
+	d.refresh()
+}
+
+func withoutRecent(list []store.Recent, id string) []store.Recent {
+	out := list[:0:0]
+	for _, r := range list {
+		if r.ID != id {
+			out = append(out, r)
 		}
 	}
-	for _, off := range saved.Disabled {
-		if present[off.ID] {
+	return out
+}
+
+func projectScope(dir project.Dir) prompt.Scope {
+	return prompt.Scope{Kind: "project", Root: dir.Root, Name: dir.Name}
+}
+
+// Snapshot returns the current state.
+func (s *Service) Snapshot() Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshot()
+}
+
+func (s *Service) snapshot() Snapshot {
+	d := s.active
+	snap := Snapshot{
+		Path:        d.store.Path,
+		RawPath:     d.store.RawPath,
+		DisplayPath: displayPath(d.store.Path),
+		Exists:      d.fileExists,
+		Scope:       d.info,
+		Scopes:      s.scopeList(),
+		Raw:         d.raw,
+		Modules:     d.modules,
+		Effective:   d.effective,
+		Disk:        d.disk,
+		Merged:      s.mergedLocked(d),
+		Options:     d.options,
+		Want:        d.want,
+		Models:      s.models,
+		Model:       s.model,
+		Gateway:     s.gateway,
+		Compiled:    d.compiledOK,
+		Compiling:   d.compiling,
+		CompileNote: d.compileNote,
+		Dirty:       prompt.Normalize(d.effective) != prompt.Normalize(d.disk),
+		RawStale:    d.rawStale,
+		Foreign:     d.foreign,
+		Conflicts:   d.conflicts,
+		Backups:     d.store.Backups(),
+		LastBackup:  d.lastBackup,
+		Message:     d.message,
+		MessageKind: d.messageKind,
+		RawLines:    prompt.LineCount(d.raw),
+		ResultLines: prompt.LineCount(d.effective),
+		DiskLines:   prompt.LineCount(d.disk),
+		Chars:       len([]rune(d.effective)),
+		RawChars:    len([]rune(d.raw)),
+		DiskChars:   len([]rune(d.disk)),
+		Total:       len(d.modules),
+	}
+	for _, m := range d.modules {
+		if m.Enabled {
+			snap.Enabled++
+		}
+	}
+	if len(snap.Backups) > 15 {
+		snap.Backups = snap.Backups[:15]
+	}
+	return snap
+}
+
+// scopeList is the global document followed by the remembered projects.
+func (s *Service) scopeList() []ScopeInfo {
+	out := []ScopeInfo{s.global.info}
+	for _, recent := range s.settings.Recent {
+		if d, ok := s.projects[recent.ID]; ok {
+			out = append(out, d.info)
 			continue
 		}
-		off.Enabled = false
-		measure(&off)
-		modules = append(modules, off)
+		out = append(out, ScopeInfo{
+			Kind:        "project",
+			ID:          recent.ID,
+			Name:        recent.Name,
+			Root:        recent.Root,
+			Path:        filepath.Join(recent.Root, ".agents", "AGENTS.md"),
+			DisplayPath: displayPath(filepath.Join(recent.Root, ".agents", "AGENTS.md")),
+		})
 	}
-	s.modules = modules
-	s.applyCompiled()
+	return out
 }
 
-// recover restores AGENTS.raw.md from its mirror when a crash or a bad write
-// left it missing or empty. The mirror is written before the raw file and read
-// only when the raw file is gone, so the author's text survives either way.
-func (s *Service) recover() {
-	raw, exists, err := s.store.ReadRaw()
-	if err != nil || (exists && strings.TrimSpace(raw) != "") {
-		return
+// mergedLocked composes what an agent in the project reads: the global
+// document, then the project's own. It is a preview, never a published file:
+// the merge belongs to whichever agent reads both.
+func (s *Service) mergedLocked(d *doc) string {
+	if d.info.Kind != "project" {
+		return ""
 	}
-	mirror, ok, err := s.store.ReadMirror()
-	if err != nil || !ok || strings.TrimSpace(mirror) == "" {
-		return
+	parts := []string{}
+	if global := strings.TrimSpace(s.global.effective); global != "" {
+		parts = append(parts, global)
 	}
-	_ = s.store.WriteRaw(mirror)
-	s.setMessage("已从备份副本恢复 AGENTS.raw.md", "warning")
+	if own := strings.TrimSpace(d.effective); own != "" {
+		parts = append(parts, own)
+	}
+	return strings.Join(parts, "\n\n")
 }
 
-func measure(m *prompt.Module) {
-	m.Lines = prompt.LineCount(m.Body)
-	m.Chars = len([]rune(m.Body))
-}
+// RefreshGateway re-reads the model catalog. The page calls it on launch and
+// when the gateway was unreachable, so a gateway started later is picked up
+// without a restart.
+func (s *Service) RefreshGateway(ctx context.Context) Snapshot {
+	status := s.engine.Status(ctx)
 
-// inputs is everything a single module's rewrite is made from. A rewrite whose
-// inputs moved is not reused for the text that replaced them. The version tag
-// retires answers made before a rewrite carried its own heading.
-func (s *Service) inputs(m prompt.Module) string {
-	return "titled\x00" + m.SourceHash + "\x00" + s.options.Key() + "\x00" + strings.TrimSpace(s.want)
-}
-
-// applyCompiled derives Effective: the enabled modules as the model last
-// rewrote them, falling back to the author's own text section by section. A
-// module keeps its rewrite only while that rewrite was made from its current
-// text, so the right side always describes what is on the left.
-func (s *Service) applyCompiled() {
-	s.effective = prompt.Effective(s.modules)
-	s.compiledOK = false
-	for _, m := range s.modules {
-		if m.Enabled && strings.TrimSpace(m.Organized) != "" && m.OrganizedHash == m.SourceHash && !prompt.Stale(m) {
-			s.compiledOK = true
-			break
-		}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	wasUp := s.gateway.Reachable
+	s.gateway = status
+	s.models = status.Models
+	if status.Reachable && !wasUp {
+		s.active.setMessage("已连接模型服务，共 "+fmt.Sprint(len(status.Models))+" 个模型", "info")
 	}
+	s.gateway.Model = s.model
+	s.active.applyCompiled()
+	return s.snapshot()
+}
+
+// SetModel chooses the model the gateway should run. The choice is the app's,
+// not one document's.
+func (s *Service) SetModel(id string) Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.model = id
+	s.engine.Choose(s.stateDir, id)
+	s.settings.Model = id
+	s.global.store.SaveSettings(s.settings)
+	s.active.compileNote = ""
+	s.active.applyCompiled()
+	return s.snapshot()
+}
+
+// SetOptions selects what every compile of this document does.
+func (s *Service) SetOptions(o prompt.Options) Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active.options = o
+	s.active.applyCompiled()
+	s.active.persist()
+	return s.snapshot()
+}
+
+// SetWant stores an optional instruction for the next compile.
+func (s *Service) SetWant(text string) Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active.want = text
+	s.active.applyCompiled()
+	s.active.persist()
+	return s.snapshot()
+}
+
+// SetRaw stores the author's text and re-parses it. It is the one call the page
+// makes while typing, and it never waits for a model.
+func (s *Service) SetRaw(text string) Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active.setRaw(text)
+	return s.snapshot()
+}
+
+// ToggleModule switches one module. The raw text keeps it; only the compiled
+// document loses or gains it.
+func (s *Service) ToggleModule(id string) Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active.toggle(id)
+	return s.snapshot()
+}
+
+// SetAll switches every module at once.
+func (s *Service) SetAll(enabled bool) Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active.setAll(enabled)
+	return s.snapshot()
+}
+
+// AddModule appends a module and writes the result.
+func (s *Service) AddModule(title string) Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active.addModule(title)
+	return s.snapshot()
+}
+
+// RenameModule retitles a module in the raw text and writes the result.
+func (s *Service) RenameModule(id, title string) Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active.rename(id, title)
+	return s.snapshot()
+}
+
+// DeleteModule removes a module, heading and body, from the raw text.
+func (s *Service) DeleteModule(id string) Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active.delete(id)
+	return s.snapshot()
 }
 
 // Compile asks the model to turn the current modules into the document agents
@@ -239,19 +542,20 @@ func (s *Service) applyCompiled() {
 // text changes while one runs.
 func (s *Service) Compile(ctx context.Context) Snapshot {
 	s.mu.Lock()
-	if s.compiling {
-		s.queued = true
+	d := s.active
+	if d.compiling {
+		d.queued = true
 		s.mu.Unlock()
 		return s.Snapshot()
 	}
-	if strings.TrimSpace(s.raw) == "" {
-		s.setMessage("还没有内容可整理", "info")
+	if strings.TrimSpace(d.raw) == "" {
+		d.setMessage("还没有内容可整理", "info")
 		s.mu.Unlock()
 		return s.Snapshot()
 	}
 	model := s.model
 	if model == "" {
-		s.setMessage("在设置里选择一个模型", "warning")
+		d.setMessage("在设置里选择一个模型", "warning")
 		s.mu.Unlock()
 		return s.Snapshot()
 	}
@@ -259,8 +563,8 @@ func (s *Service) Compile(ctx context.Context) Snapshot {
 	// Only sections whose text moved since their rewrite go to the model. The
 	// rest keep the answer they already have, so editing one section never
 	// rewords the others.
-	pending := make([]prompt.Module, 0, len(s.modules))
-	for _, m := range s.modules {
+	pending := make([]prompt.Module, 0, len(d.modules))
+	for _, m := range d.modules {
 		if prompt.Stale(m) {
 			pending = append(pending, m)
 		}
@@ -269,14 +573,14 @@ func (s *Service) Compile(ctx context.Context) Snapshot {
 		s.mu.Unlock()
 		return s.Snapshot()
 	}
-	options, want := s.options, s.want
+	options, want, scope := d.options, d.want, d.scope
 
-	s.compiling = true
 	runCtx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
+	d.compiling = true
+	d.cancel = cancel
 	s.mu.Unlock()
 
-	instruction := prompt.BuildModuleInstruction(options, want)
+	instruction := prompt.BuildScopedModuleInstruction(scope, options, want)
 	answers := make(map[string]string, len(pending))
 
 	// Sections are independent, so they go to the model side by side. A
@@ -290,8 +594,8 @@ func (s *Service) Compile(ctx context.Context) Snapshot {
 	slots := make(chan struct{}, 4)
 
 	for _, m := range pending {
-		cacheKey := s.inputs(m)
-		if hit, ok := s.cache.Get(cacheKey); ok && strings.TrimSpace(hit) != "" {
+		cacheKey := d.inputs(m)
+		if hit, ok := d.cache.Get(cacheKey); ok && strings.TrimSpace(hit) != "" {
 			answers[m.ID] = hit
 			continue
 		}
@@ -308,7 +612,7 @@ func (s *Service) Compile(ctx context.Context) Snapshot {
 				if strings.TrimSpace(answer) == "" {
 					err = errors.New("模型返回了空内容")
 				} else {
-					s.cache.Put(cacheKey, answer)
+					d.cache.Put(cacheKey, answer)
 					mu.Lock()
 					answers[m.ID] = answer
 					mu.Unlock()
@@ -327,268 +631,58 @@ func (s *Service) Compile(ctx context.Context) Snapshot {
 	err := firstErr
 
 	s.mu.Lock()
-	again := s.queued
-	s.queued = false
-	s.compiling = false
-	s.cancel = nil
+	if d != s.active {
+		// The author switched documents while the model worked: the answers
+		// belong to a document that is no longer on screen, so they are
+		// stored where they were made and nothing else changes.
+		d.compiling, d.queued, d.cancel = false, false, nil
+		s.mu.Unlock()
+		return s.Snapshot()
+	}
+	again := d.queued
+	d.queued, d.compiling, d.cancel = false, false, nil
 	if errors.Is(err, context.Canceled) {
 		s.mu.Unlock()
 		return s.Snapshot()
 	}
 	if err != nil {
-		s.compileNote = friendlyError(err)
+		d.compileNote = friendlyError(err)
 	}
 	// A module that was edited again mid-flight keeps the answer only when it
 	// still belongs to the text that answer was made from.
-	for i := range s.modules {
-		answer, ok := answers[s.modules[i].ID]
+	for i := range d.modules {
+		answer, ok := answers[d.modules[i].ID]
 		if !ok {
 			continue
 		}
-		s.modules[i] = prompt.Organize(s.modules[i], answer)
+		d.modules[i] = prompt.Organize(d.modules[i], answer)
 	}
-	s.applyCompiled()
+	d.applyCompiled()
 	if err == nil {
-		s.compileNote = ""
+		d.compileNote = ""
 	}
 	// The rewrites are part of what the app remembers: a restart reuses them
 	// instead of spending a model call on text that has not moved.
-	s.persist()
-	if s.writeCompiled() && err == nil {
-		s.setMessage("已整理并写入 "+displayPath(s.store.Path), "success")
+	d.persist()
+	if d.writeCompiled() && err == nil {
+		d.setMessage("已整理并写入 "+displayPath(d.store.Path), "success")
 	}
 	snap := s.snapshot()
 	s.mu.Unlock()
 
-	if again {
+	if again && d.hasStale() {
 		// The author kept typing: one more pass for whatever moved, never a
 		// second pass for text that already has its rewrite.
-		if s.hasStale() {
-			return s.Compile(context.Background())
-		}
+		return s.Compile(context.Background())
 	}
 	return snap
-}
-
-// hasStale reports whether any module still needs the model.
-func (s *Service) hasStale() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, m := range s.modules {
-		if prompt.Stale(m) {
-			return true
-		}
-	}
-	return false
 }
 
 // CancelCompile stops a compile in flight, for a quit or a reload.
 func (s *Service) CancelCompile() {
 	s.mu.Lock()
-	if s.cancel != nil {
-		s.cancel()
-	}
-	s.queued = false
-	s.mu.Unlock()
-}
-
-// Snapshot returns the current state.
-func (s *Service) Snapshot() Snapshot {
-	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.snapshot()
-}
-
-func (s *Service) snapshot() Snapshot {
-	snap := Snapshot{
-		Path:        s.store.Path,
-		RawPath:     s.store.RawPath,
-		DisplayPath: displayPath(s.store.Path),
-		Exists:      s.fileExists,
-		Raw:         s.raw,
-		Modules:     s.modules,
-		Effective:   s.effective,
-		Disk:        s.disk,
-		Options:     s.options,
-		Want:        s.want,
-		Models:      s.models,
-		Model:       s.model,
-		Gateway:     s.gateway,
-		Compiled:    s.compiledOK,
-		Compiling:   s.compiling,
-		CompileNote: s.compileNote,
-		Dirty:       prompt.Normalize(s.effective) != prompt.Normalize(s.disk),
-		Backups:     s.store.Backups(),
-		LastBackup:  s.lastBackup,
-		Message:     s.message,
-		MessageKind: s.messageKind,
-		RawLines:    prompt.LineCount(s.raw),
-		ResultLines: prompt.LineCount(s.effective),
-		DiskLines:   prompt.LineCount(s.disk),
-		Chars:       len([]rune(s.effective)),
-		RawChars:    len([]rune(s.raw)),
-		DiskChars:   len([]rune(s.disk)),
-		Total:       len(s.modules),
-	}
-	for _, m := range s.modules {
-		if m.Enabled {
-			snap.Enabled++
-		}
-	}
-	if len(snap.Backups) > 15 {
-		snap.Backups = snap.Backups[:15]
-	}
-	return snap
-}
-
-// RefreshGateway re-reads the model catalog. The page calls it on launch and
-// when the gateway was unreachable, so a gateway started later is picked up
-// without a restart.
-func (s *Service) RefreshGateway(ctx context.Context) Snapshot {
-	status := s.engine.Status(ctx)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	wasUp := s.gateway.Reachable
-	s.gateway = status
-	s.models = status.Models
-	if status.Reachable && !wasUp {
-		s.setMessage("已连接模型服务，共 "+fmt.Sprint(len(status.Models))+" 个模型", "info")
-	}
-	s.gateway.Model = s.model
-	s.applyCompiled()
-	return s.snapshot()
-}
-
-// SetRaw stores the author's text and re-parses it. It is the one call the
-// page makes while typing, and it never waits for a model.
-func (s *Service) SetRaw(text string) Snapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	off := map[string]bool{}
-	rewrites := map[string]prompt.Module{}
-	for _, m := range s.modules {
-		if !m.Enabled {
-			off[m.ID] = true
-		}
-		if strings.TrimSpace(m.Organized) != "" {
-			rewrites[m.ID] = m
-		}
-	}
-	present := map[string]bool{}
-	modules := prompt.Parse(text)
-	for i := range modules {
-		present[modules[i].ID] = true
-		if off[modules[i].ID] {
-			modules[i].Enabled = false
-		}
-		if was, ok := rewrites[modules[i].ID]; ok && was.OrganizedHash == modules[i].SourceHash {
-			modules[i].Organized = was.Organized
-			modules[i].OrganizedHash = was.OrganizedHash
-			modules[i].OrganizedTitle = was.OrganizedTitle
-		}
-	}
-	for _, m := range s.modules {
-		if !m.Enabled && !present[m.ID] {
-			modules = append(modules, m)
-		}
-	}
-	s.raw = text
-	s.modules = modules
-	s.applyCompiled()
-	_ = s.store.WriteRaw(text)
-	s.persist()
-	return s.snapshot()
-}
-
-// SetWant stores an optional instruction for the next compile.
-func (s *Service) SetWant(text string) Snapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.want = text
-	s.applyCompiled()
-	s.persist()
-	return s.snapshot()
-}
-
-// ToggleModule switches one module. The raw text keeps it; only the compiled
-// document loses or gains it.
-func (s *Service) ToggleModule(id string) Snapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.modules {
-		if s.modules[i].ID == id {
-			s.modules[i].Enabled = !s.modules[i].Enabled
-			break
-		}
-	}
-	s.applyCompiled()
-	s.persist()
-	s.setMessage("", "")
-	s.writeCompiled()
-	return s.snapshot()
-}
-
-// SetAll switches every module at once.
-func (s *Service) SetAll(enabled bool) Snapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.modules {
-		s.modules[i].Enabled = enabled
-	}
-	s.applyCompiled()
-	s.persist()
-	s.writeCompiled()
-	return s.snapshot()
-}
-
-// SetOptions selects what every compile does.
-func (s *Service) SetOptions(o prompt.Options) Snapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.options = o
-	s.applyCompiled()
-	s.persist()
-	return s.snapshot()
-}
-
-// SetModel chooses the model the gateway should run.
-func (s *Service) SetModel(id string) Snapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.model = id
-	s.engine.Choose(s.stateDir, id)
-	s.compileNote = ""
-	s.applyCompiled()
-	s.persist()
-	return s.snapshot()
-}
-
-// writeCompiled produces AGENTS.md from the effective document, backing up the
-// version it replaces. It is called by every change that can alter what agents
-// read, so the switches are the whole publishing control. A failed write
-// leaves the previous file untouched and reports why.
-func (s *Service) writeCompiled() bool {
-	doc := prompt.Effective(s.modules)
-	if prompt.Normalize(doc) == prompt.Normalize(s.disk) {
-		return false
-	}
-
-	backup, err := s.store.Backup()
-	if err != nil {
-		s.setMessage("备份失败，未写入："+err.Error(), "error")
-		return false
-	}
-	if err := s.store.Write(doc); err != nil {
-		s.setMessage("写入失败，原文件未改动："+err.Error(), "error")
-		return false
-	}
-	if backup != "" {
-		s.lastBackup = filepath.Base(backup)
-	}
-	s.disk = doc
-	s.fileExists = true
-	return true
+	s.active.stopCompile()
 }
 
 // Apply writes the compiled document now, for the ⌘S shortcut and the page's
@@ -596,260 +690,70 @@ func (s *Service) writeCompiled() bool {
 func (s *Service) Apply() Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.draftTimerPending() {
-		// The page saves the draft on its own timer; a write here would use
-		// text the author is still typing.
-		return s.snapshot()
-	}
-	if s.writeCompiled() {
-		s.setMessage("已写入 "+displayPath(s.store.Path), "success")
+	if s.active.writeCompiled() {
+		s.active.setMessage("已写入 "+displayPath(s.active.store.Path), "success")
+	} else if s.active.foreign {
+		s.active.setMessage("AGENTS.md 在别处被改动，未覆盖；重新读取后再写入", "warning")
 	} else {
-		s.setMessage("已是最新，无需写入", "info")
+		s.active.setMessage("已是最新，无需写入", "info")
 	}
 	return s.snapshot()
 }
 
-// draftTimerPending always answers false: the page owns its own debounce, and
-// this seam exists so Apply reads as a decision rather than an accident.
-func (s *Service) draftTimerPending() bool { return false }
-
-// AddModule appends a module and writes the result.
-func (s *Service) AddModule(title string) Snapshot {
+// ResolveConflict settles one section a teammate changed: "disk" takes what
+// the repository holds, "mine" publishes this machine's version over it.
+func (s *Service) ResolveConflict(id, choice string) Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	title = strings.TrimSpace(title)
-	if title == "" {
-		title = "新模块"
-	}
-	s.raw = strings.TrimRight(s.raw, "\n")
-	if s.raw != "" {
-		s.raw += "\n\n"
-	}
-	s.raw += "## " + title + "\n"
-	s.reparseLocked()
-	s.writeRawLocked()
-	s.writeCompiled()
-	s.setMessage("已新增「"+title+"」，写入 AGENTS.md", "success")
+	s.active.resolve(id, choice)
 	return s.snapshot()
-}
-
-// RenameModule retitles a module in the raw text and writes the result.
-func (s *Service) RenameModule(id, title string) Snapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	title = strings.TrimSpace(title)
-	if title == "" {
-		return s.snapshot()
-	}
-	for _, m := range s.modules {
-		if m.ID != id {
-			continue
-		}
-		old := "#" + strings.Repeat("#", m.Level-1) + " " + m.Title
-		if m.Title == "" {
-			// The preamble has no heading to retitle; it becomes a module.
-			s.raw = "## " + title + "\n" + s.raw
-		} else {
-			next := "#" + strings.Repeat("#", m.Level-1) + " " + title
-			s.raw = strings.Replace(s.raw, old, next, 1)
-		}
-		s.reparseLocked()
-		s.writeRawLocked()
-		s.writeCompiled()
-		s.setMessage("已重命名为「"+title+"」", "success")
-		return s.snapshot()
-	}
-	return s.snapshot()
-}
-
-// DeleteModule removes a module, heading and body, from the raw text.
-func (s *Service) DeleteModule(id string) Snapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i, m := range s.modules {
-		if m.ID != id {
-			continue
-		}
-		s.raw = removeModule(s.raw, m)
-		s.modules = append(s.modules[:i], s.modules[i+1:]...)
-		s.reparseLocked()
-		s.writeRawLocked()
-		s.writeCompiled()
-		s.setMessage("已删除「"+(m.Title)+"」", "success")
-		return s.snapshot()
-	}
-	return s.snapshot()
-}
-
-// reparseLocked re-reads the modules from the raw text, keeping the switches
-// the author set on modules that still exist and the rewrites that still
-// belong to their text.
-func (s *Service) reparseLocked() {
-	off := map[string]bool{}
-	rewrites := map[string]prompt.Module{}
-	for _, m := range s.modules {
-		if !m.Enabled {
-			off[m.ID] = true
-		}
-		if strings.TrimSpace(m.Organized) != "" {
-			rewrites[m.ID] = m
-		}
-	}
-	modules := prompt.Parse(s.raw)
-	for i := range modules {
-		if off[modules[i].ID] {
-			modules[i].Enabled = false
-		}
-		if was, ok := rewrites[modules[i].ID]; ok && was.OrganizedHash == modules[i].SourceHash {
-			modules[i].Organized = was.Organized
-			modules[i].OrganizedHash = was.OrganizedHash
-			modules[i].OrganizedTitle = was.OrganizedTitle
-		}
-	}
-	s.modules = modules
-	s.applyCompiled()
-	s.persist()
-}
-
-// friendlyError turns a gateway error into what the author can act on.
-func friendlyError(err error) string {
-	text := err.Error()
-	switch {
-	case strings.Contains(text, "switched off"), strings.Contains(text, "is not served"):
-		return "所选模型在 magpie 里已关闭或不再提供，在设置里换一个模型"
-	case strings.Contains(text, "no access to model"):
-		return "所选模型没有访问权限，在设置里换一个模型"
-	case strings.Contains(text, "invalid converted request type"):
-		return "所选模型不接受这种请求，在设置里换一个模型"
-	case strings.Contains(text, "Connection refused"), strings.Contains(text, "connect: connection refused"):
-		return "连不上模型服务，确认它在运行"
-	case strings.Contains(text, "context deadline exceeded"), strings.Contains(text, "超时"):
-		return "模型服务没有及时返回"
-	}
-	if len(text) > 200 {
-		return text[:200] + "…"
-	}
-	return text
-}
-
-func (s *Service) writeRawLocked() {
-	if err := s.store.WriteRaw(s.raw); err != nil {
-		s.setMessage("保存原文失败："+err.Error(), "error")
-	}
-}
-
-// removeModule deletes one module's heading and body from a raw document,
-// leaving the text that follows it intact.
-func removeModule(raw string, m prompt.Module) string {
-	lines := strings.Split(raw, "\n")
-	if m.Title == "" {
-		return raw
-	}
-	heading := strings.Repeat("#", m.Level) + " " + m.Title
-	start, end := -1, len(lines)
-	for i, line := range lines {
-		if start < 0 {
-			if strings.TrimSpace(line) == heading {
-				start = i
-			}
-			continue
-		}
-		if lvl, _, ok := prompt.Heading(line); ok && lvl <= m.Level {
-			end = i
-			break
-		}
-	}
-	if start < 0 {
-		return raw
-	}
-	for end > start && strings.TrimSpace(lines[end-1]) == "" {
-		end--
-	}
-	out := append(append([]string{}, lines[:start]...), lines[end:]...)
-	return strings.TrimLeft(strings.Join(out, "\n"), "\n")
 }
 
 // Reload reads both files again, dropping unsaved edits.
 func (s *Service) Reload() Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.load()
-	s.setMessage("已重新读取磁盘上的文件", "info")
+	s.active.reload()
+	s.active.setMessage("已重新读取磁盘上的文件", "info")
 	return s.snapshot()
 }
 
-// DiskChanged reports whether AGENTS.md changed outside the app.
+// DiskChanged reports whether the compiled document changed outside the app.
 func (s *Service) DiskChanged() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	text, _, err := s.store.ReadSource()
-	if err != nil {
-		return false
-	}
-	return text != s.disk
+	return s.active.foreignNow()
 }
 
 // Restore puts a backup of the compiled document back on disk.
 func (s *Service) Restore(name string) Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	text, err := s.store.ReadBackup(name)
-	if err != nil {
-		s.setMessage("读取备份失败："+err.Error(), "error")
-		return s.snapshot()
-	}
-	if backup, err := s.store.Backup(); err != nil {
-		s.setMessage("备份当前版本失败："+err.Error(), "error")
-		return s.snapshot()
-	} else if backup != "" {
-		s.lastBackup = filepath.Base(backup)
-	}
-	if err := s.store.Write(text); err != nil {
-		s.setMessage("写入失败："+err.Error(), "error")
-		return s.snapshot()
-	}
-	s.disk = text
-	s.fileExists = true
-	s.setMessage("已恢复备份 "+name, "success")
+	s.active.restore(name)
 	return s.snapshot()
 }
 
-// Reveal shows AGENTS.md in the file manager.
+// Reveal shows the compiled document in the file manager.
 func (s *Service) Reveal() error {
 	s.mu.Lock()
-	path := s.store.Path
+	path := s.active.store.Path
 	s.mu.Unlock()
 	return Reveal(path)
 }
 
-// RevealBackups opens the backups folder.
+// RevealBackups opens the backups folder of the document on screen.
 func (s *Service) RevealBackups() error {
-	return mygo.Shell.OpenPath(filepath.Join(s.store.StateDir, "backups"))
+	s.mu.Lock()
+	dir := filepath.Join(s.active.store.StateDir, "backups")
+	s.mu.Unlock()
+	return mygoShellOpen(dir)
 }
 
 // Reveal shows a file in the file manager. It is a package function so the
 // native menu can call it without a service value.
 func Reveal(path string) error {
-	mygo.Shell.ShowItemInFolder(path)
+	mygoShellReveal(path)
 	return nil
-}
-
-func (s *Service) setMessage(text, kind string) {
-	s.message, s.messageKind = text, kind
-}
-
-func (s *Service) persist() {
-	st := store.State{Options: s.options, Model: s.model, Want: s.want}
-	for _, m := range s.modules {
-		if !m.Enabled {
-			m.Enabled = false
-			st.Disabled = append(st.Disabled, m)
-		}
-		if strings.TrimSpace(m.Organized) != "" {
-			st.Organized = append(st.Organized, m)
-		}
-	}
-	_ = s.store.SaveState(st)
 }
 
 func displayPath(path string) string {

@@ -10,6 +10,26 @@ export interface Backup {
   size: number;
 }
 
+/**
+ * Conflict is one section a teammate changed on disk while this machine also
+ * had unsaved work for it. Both versions are shown, and the author picks.
+ */
+export interface Conflict {
+  id: string;
+  title: string;
+  /**
+   * Heading is the heading the section carries in the file on disk, which is
+   * what a decision has to replace.
+   */
+  heading: string;
+  /**
+   * Mine is what this machine would publish; Disk is what the repository
+   * holds now.
+   */
+  mine: string;
+  disk: string;
+}
+
 export interface Model {
   id: string;
   name: string;
@@ -40,6 +60,26 @@ export interface Options {
 }
 
 /**
+ * ScopeInfo names one document the app keeps: where it lives, how it is shown,
+ * and the identifier a project is remembered by.
+ */
+export interface ScopeInfo {
+  /** Kind is "global" or "project". */
+  kind: string;
+  /** ID is the project's stable identity, empty for the global document. */
+  id: string;
+  /** Name is the folder name of the project, or "全局" for the global file. */
+  name: string;
+  /** Root is the repository root of the project, empty for the global file. */
+  root: string;
+  /** Path and RawPath are the compiled document and the text it comes from. */
+  path: string;
+  rawPath: string;
+  /** DisplayPath is Path with the home directory shortened to ~. */
+  displayPath: string;
+}
+
+/**
  * Snapshot is everything the page draws. Bound methods return it whole, so the
  * page keeps no copy of a fact the app owns.
  */
@@ -48,6 +88,12 @@ export interface Snapshot {
   rawPath: string;
   displayPath: string;
   exists: boolean;
+  /**
+   * Scope is the document on screen; Scopes are the ones the app can switch
+   * to, global first.
+   */
+  scope: ScopeInfo;
+  scopes: ScopeInfo[];
   /**
    * Raw is the author's own text. The page edits this, and nothing
    * rewrites it.
@@ -64,8 +110,13 @@ export interface Snapshot {
    * last rewrote them.
    */
   effective: string;
-  /** Disk is AGENTS.md as it is now. */
+  /** Disk is the compiled document as it is now. */
   disk: string;
+  /**
+   * Merged is what a project's agents see: the global document followed by
+   * the project's own. It is empty for the global scope.
+   */
+  merged: string;
   options: Options;
   want: string;
   models: Model[];
@@ -79,6 +130,17 @@ export interface Snapshot {
   compiling: boolean;
   compileNote: string;
   dirty: boolean;
+  /**
+   * RawStale is true when the source file changed on disk under us: the
+   * page offers to reload instead of saving over a teammate's edit.
+   */
+  rawStale: boolean;
+  /**
+   * Foreign is true when the compiled file changed outside the app, so the
+   * next write would clobber it.
+   */
+  foreign: boolean;
+  conflicts: Conflict[];
   backups: Backup[];
   lastBackup: string;
   message: string;
@@ -134,9 +196,24 @@ export const Agents = {
   deleteModule(id: string): Promise<Snapshot> {
     return call("Agents.DeleteModule", id);
   },
-  /** DiskChanged reports whether AGENTS.md changed outside the app. */
+  /** DiskChanged reports whether the compiled document changed outside the app. */
   diskChanged(): Promise<boolean> {
     return call("Agents.DiskChanged");
+  },
+  /** Forget drops a project from the list. Its files stay where they are. */
+  forget(id: string): Promise<Snapshot> {
+    return call("Agents.Forget", id);
+  },
+  /**
+   * OpenPath switches to the project that holds path, adding it to the remembered
+   * ones. The path may be a subdirectory: the repository root owns the document.
+   */
+  openPath(path: string): Promise<Snapshot> {
+    return call("Agents.OpenPath", path);
+  },
+  /** OpenProject asks for a folder and switches to it. */
+  openProject(): Promise<Snapshot> {
+    return call("Agents.OpenProject");
   },
   /**
    * RefreshGateway re-reads the model catalog. The page calls it on launch and
@@ -154,15 +231,22 @@ export const Agents = {
   renameModule(id: string, title: string): Promise<Snapshot> {
     return call("Agents.RenameModule", id, title);
   },
+  /**
+   * ResolveConflict settles one section a teammate changed: "disk" takes what
+   * the repository holds, "mine" publishes this machine's version over it.
+   */
+  resolveConflict(id: string, choice: string): Promise<Snapshot> {
+    return call("Agents.ResolveConflict", id, choice);
+  },
   /** Restore puts a backup of the compiled document back on disk. */
   restore(name: string): Promise<Snapshot> {
     return call("Agents.Restore", name);
   },
-  /** Reveal shows AGENTS.md in the file manager. */
+  /** Reveal shows the compiled document in the file manager. */
   reveal(): Promise<void> {
     return call("Agents.Reveal");
   },
-  /** RevealBackups opens the backups folder. */
+  /** RevealBackups opens the backups folder of the document on screen. */
   revealBackups(): Promise<void> {
     return call("Agents.RevealBackups");
   },
@@ -170,17 +254,20 @@ export const Agents = {
   setAll(enabled: boolean): Promise<Snapshot> {
     return call("Agents.SetAll", enabled);
   },
-  /** SetModel chooses the model the gateway should run. */
+  /**
+   * SetModel chooses the model the gateway should run. The choice is the app's,
+   * not one document's.
+   */
   setModel(id: string): Promise<Snapshot> {
     return call("Agents.SetModel", id);
   },
-  /** SetOptions selects what every compile does. */
+  /** SetOptions selects what every compile of this document does. */
   setOptions(o: Options): Promise<Snapshot> {
     return call("Agents.SetOptions", o);
   },
   /**
-   * SetRaw stores the author's text and re-parses it. It is the one call the
-   * page makes while typing, and it never waits for a model.
+   * SetRaw stores the author's text and re-parses it. It is the one call the page
+   * makes while typing, and it never waits for a model.
    */
   setRaw(text: string): Promise<Snapshot> {
     return call("Agents.SetRaw", text);
@@ -200,6 +287,10 @@ export const Agents = {
   toggleModule(id: string): Promise<Snapshot> {
     return call("Agents.ToggleModule", id);
   },
+  /** UseGlobal switches the screen to the global document. */
+  useGlobal(): Promise<Snapshot> {
+    return call("Agents.UseGlobal");
+  },
 } as const;
 
 // ---- Events ----
@@ -211,4 +302,10 @@ export const events = {
    * to reload a file that changed outside the app.
    */
   focused: event<boolean>("focused"),
+  /**
+   * Scope is emitted when the window was asked to show another document from
+   * outside the page, such as a folder on the command line or the file menu. The
+   * page answers by reading the snapshot.
+   */
+  scope: event<boolean>("scope"),
 } as const;

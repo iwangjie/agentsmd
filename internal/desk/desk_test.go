@@ -59,7 +59,7 @@ func newService(t *testing.T, doc string) *Service {
 	return s
 }
 
-const doc = `## SOUL
+const sampleDoc = `## SOUL
 - Be concise.
 
 ## Tools
@@ -71,8 +71,8 @@ const doc = `## SOUL
 
 func TestSetRawKeepsRawAndParsesModules(t *testing.T) {
 	s := newService(t, "")
-	snap := s.SetRaw(doc)
-	if snap.Raw != doc {
+	snap := s.SetRaw(sampleDoc)
+	if snap.Raw != sampleDoc {
 		t.Fatalf("raw = %q", snap.Raw)
 	}
 	if len(snap.Modules) != 3 {
@@ -86,13 +86,13 @@ func TestSetRawKeepsRawAndParsesModules(t *testing.T) {
 // The switches are the publishing control: turning one off writes AGENTS.md
 // without touching the author's raw text.
 func TestToggleWritesCompiledFileOnly(t *testing.T) {
-	s := newService(t, doc)
+	s := newService(t, sampleDoc)
 	snap := s.ToggleModule("tools")
 	if snap.Modules[1].Enabled {
 		t.Fatal("module still enabled")
 	}
 
-	onDisk, err := os.ReadFile(s.store.Path)
+	onDisk, err := os.ReadFile(s.active.store.Path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +100,7 @@ func TestToggleWritesCompiledFileOnly(t *testing.T) {
 		t.Fatalf("disabled module written: %s", onDisk)
 	}
 
-	raw, err := os.ReadFile(s.store.RawPath)
+	raw, err := os.ReadFile(s.active.store.RawPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,14 +109,14 @@ func TestToggleWritesCompiledFileOnly(t *testing.T) {
 	}
 
 	snap = s.ToggleModule("tools")
-	onDisk, _ = os.ReadFile(s.store.Path)
+	onDisk, _ = os.ReadFile(s.active.store.Path)
 	if !strings.Contains(string(onDisk), "control apps") {
 		t.Fatalf("re-enabled module missing: %s", onDisk)
 	}
 }
 
 func TestAddRenameDeleteModule(t *testing.T) {
-	s := newService(t, doc)
+	s := newService(t, sampleDoc)
 
 	snap := s.AddModule("Memory")
 	if !strings.Contains(snap.Raw, "## Memory") {
@@ -141,7 +141,7 @@ func TestAddRenameDeleteModule(t *testing.T) {
 		}
 	}
 
-	onDisk, _ := os.ReadFile(s.store.Path)
+	onDisk, _ := os.ReadFile(s.active.store.Path)
 	if strings.Contains(string(onDisk), "Recall") {
 		t.Fatalf("deleted module still in AGENTS.md: %s", onDisk)
 	}
@@ -161,15 +161,15 @@ func TestDeleteLastModuleLeavesPrecedingText(t *testing.T) {
 // A rewrite belongs to the text it was made from: editing a section drops its
 // rewrite, and the section beside it keeps its own.
 func TestRewriteFollowsItsModule(t *testing.T) {
-	s := newService(t, doc)
+	s := newService(t, sampleDoc)
 	s.mu.Lock()
-	for i := range s.modules {
-		if s.modules[i].ID != "tools" {
+	for i := range s.active.modules {
+		if s.active.modules[i].ID != "tools" {
 			continue
 		}
-		s.modules[i] = prompt.Organize(s.modules[i], "## Tools\n- `lcu`: drive the desktop.\n")
+		s.active.modules[i] = prompt.Organize(s.active.modules[i], "## Tools\n- `lcu`: drive the desktop.\n")
 	}
-	s.applyCompiled()
+	s.active.applyCompiled()
 	s.mu.Unlock()
 
 	snap := s.Snapshot()
@@ -233,7 +233,7 @@ func TestHeadingTranslatedInDocumentOnly(t *testing.T) {
 		t.Fatalf("organized heading not kept: %q", snap.Modules[0].OrganizedTitle)
 	}
 
-	onDisk, err := os.ReadFile(s.store.Path)
+	onDisk, err := os.ReadFile(s.active.store.Path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func TestHeadingTranslatedInDocumentOnly(t *testing.T) {
 		t.Fatalf("AGENTS.md = %s", onDisk)
 	}
 
-	raw, err := os.ReadFile(s.store.RawPath)
+	raw, err := os.ReadFile(s.active.store.RawPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func TestHeadingTranslatedInDocumentOnly(t *testing.T) {
 		t.Fatalf("source file lost its own heading: %s", raw)
 	}
 
-	again, err := New(s.store.Path, s.store.StateDir)
+	again, err := New(s.active.store.Path, s.active.store.StateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,18 +265,18 @@ func TestHeadingTranslatedInDocumentOnly(t *testing.T) {
 // Rewrites survive a restart, so a launch does not spend model calls on text
 // the app already organized.
 func TestRewritesSurviveRestart(t *testing.T) {
-	s := newService(t, doc)
+	s := newService(t, sampleDoc)
 	s.mu.Lock()
-	for i := range s.modules {
-		if s.modules[i].ID == "soul" {
-			s.modules[i] = prompt.Organize(s.modules[i], "## SOUL\n- Say little.\n")
+	for i := range s.active.modules {
+		if s.active.modules[i].ID == "soul" {
+			s.active.modules[i] = prompt.Organize(s.active.modules[i], "## SOUL\n- Say little.\n")
 		}
 	}
-	s.applyCompiled()
-	s.persist()
+	s.active.applyCompiled()
+	s.active.persist()
 	s.mu.Unlock()
 
-	again, err := New(s.store.Path, s.store.StateDir)
+	again, err := New(s.active.store.Path, s.active.store.StateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,17 +294,17 @@ func TestRewritesSurviveRestart(t *testing.T) {
 // A rewrite saved before headings were translated has no heading of its own,
 // so the app reports work outstanding rather than presenting it as finished.
 func TestHeadinglessRewriteIsOutstanding(t *testing.T) {
-	s := newService(t, doc)
+	s := newService(t, sampleDoc)
 	var calls int64
 	s.engine = blockedEngine(t, &calls)
 	s.mu.Lock()
 	s.model = "test"
-	for i := range s.modules {
-		s.modules[i].Organized = "- body only\n"
-		s.modules[i].OrganizedHash = s.modules[i].SourceHash
+	for i := range s.active.modules {
+		s.active.modules[i].Organized = "- body only\n"
+		s.active.modules[i].OrganizedHash = s.active.modules[i].SourceHash
 	}
-	s.applyCompiled()
-	compiled := s.compiledOK
+	s.active.applyCompiled()
+	compiled := s.active.compiledOK
 	s.mu.Unlock()
 
 	if compiled {
@@ -329,7 +329,7 @@ func TestHeadinglessRewriteIsOutstanding(t *testing.T) {
 // Compile skips sections whose rewrite still matches, so a second pass over
 // unchanged text asks the model nothing.
 func TestCompileSkipsUnchangedModules(t *testing.T) {
-	s := newService(t, doc)
+	s := newService(t, sampleDoc)
 	var calls int64
 	s.engine = blockedEngine(t, &calls)
 	s.mu.Lock()
@@ -355,7 +355,7 @@ func TestCompileSkipsUnchangedModules(t *testing.T) {
 // A rewrite is kept across a restart, so launching the app does not spend a
 // model call on text the author already organized.
 func TestCompilePersistsRewrites(t *testing.T) {
-	s := newService(t, doc)
+	s := newService(t, sampleDoc)
 	var calls int64
 	s.engine = blockedEngine(t, &calls)
 	s.mu.Lock()
@@ -368,7 +368,7 @@ func TestCompilePersistsRewrites(t *testing.T) {
 		t.Fatal("no rewrite was asked for")
 	}
 
-	again, err := New(s.store.Path, s.store.StateDir)
+	again, err := New(s.active.store.Path, s.active.store.StateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -386,7 +386,7 @@ func TestRawSurvivesRestart(t *testing.T) {
 	s := newService(t, "")
 	s.SetRaw("# 我的规则\n\n尽量用中文回复。\n")
 
-	again, err := New(s.store.Path, s.store.StateDir)
+	again, err := New(s.active.store.Path, s.active.store.StateDir)
 	if err != nil {
 		t.Fatal(err)
 	}

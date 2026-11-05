@@ -447,18 +447,50 @@ func dropEmpty(modules []Module) []Module {
 	return out
 }
 
+// Scope names the document being compiled: the global one every repository
+// inherits, or one project's own. The wording decides what the model treats as
+// in-bounds, so a project compile never edits rules that belong elsewhere.
+type Scope struct {
+	// Kind is "global" or "project".
+	Kind string
+	// Root is the project's repository root, empty for the global document.
+	Root string
+	// Name is the project's folder name, for the instruction's first line.
+	Name string
+}
+
+// GlobalScope is the document in ~/.agents.
+func GlobalScope() Scope { return Scope{Kind: "global"} }
+
 // BuildInstruction is the prompt sent to the model alongside the enabled
 // modules. want is what the user typed as their expectation; the options are
 // the app-wide defaults from settings.
 func BuildInstruction(o Options, want string) string {
+	return BuildScopedInstruction(GlobalScope(), o, want)
+}
+
+// BuildScopedInstruction is BuildInstruction for one document scope.
+func BuildScopedInstruction(sc Scope, o Options, want string) string {
 	var b strings.Builder
-	b.WriteString("You maintain a global AGENTS.md instruction file for AI coding agents.\n")
+	if sc.Kind == "project" {
+		name := sc.Name
+		if name == "" {
+			name = "this project"
+		}
+		b.WriteString("You maintain the project AGENTS.md instruction file for AI coding agents working in " + name + ".\n")
+		b.WriteString("This file applies to one repository only; rules that hold everywhere belong in the user's global file, so never invent them here.\n")
+	} else {
+		b.WriteString("You maintain a global AGENTS.md instruction file for AI coding agents.\n")
+	}
 	b.WriteString("Rewrite the file below and output only the complete revised Markdown: no commentary, no title of your own, no surrounding code fence.\n\n")
 	b.WriteString("Always preserve:\n")
 	b.WriteString("- Every actionable rule, constraint, preference and exception.\n")
 	b.WriteString("- Every path, command, identifier, code span and URL exactly as written.\n")
 	b.WriteString("- The heading levels and the order of sections. A heading's wording may change, its level and place may not.\n")
 	b.WriteString("- The author's intent. Never invent rules, tools or facts.\n\n")
+	if sc.Kind == "project" {
+		b.WriteString("- The project's own commands, package names, paths and script names exactly as written; never substitute a plausible-looking command for one you were not given.\n\n")
+	}
 	if !o.Translate {
 		b.WriteString("Keep the prose in its original language.\n")
 	}
@@ -492,8 +524,14 @@ func ModuleHash(m Module) string {
 // next to the text it came from. The heading is part of the answer, so a
 // translated section is translated in its title too.
 func BuildModuleInstruction(o Options, want string) string {
+	return BuildScopedModuleInstruction(GlobalScope(), o, want)
+}
+
+// BuildScopedModuleInstruction is BuildModuleInstruction for one document
+// scope.
+func BuildScopedModuleInstruction(sc Scope, o Options, want string) string {
 	var b strings.Builder
-	b.WriteString(BuildInstruction(o, want))
+	b.WriteString(BuildScopedInstruction(sc, o, want))
 	b.WriteString("\nScope: the document below is one section of the file. Answer with that one section only, including its heading line.\n")
 	return b.String()
 }
@@ -526,6 +564,41 @@ func Organize(m Module, answer string) Module {
 	m.OrganizedTitle = title
 	m.OrganizedHash = m.SourceHash
 	return m
+}
+
+// ReplaceSection returns doc with one section's heading and body replaced,
+// leaving every other section byte for byte as it was. A section that is not
+// there yet is appended. It is how a decision about one section is published
+// without rewriting the rest of a document a teammate may have changed.
+func ReplaceSection(doc, heading, newHeading, newBody string) string {
+	modules := Parse(doc)
+	key := strings.ToLower(strings.TrimSpace(heading))
+	found := false
+	for i := range modules {
+		if strings.ToLower(strings.TrimSpace(modules[i].Title)) != key {
+			continue
+		}
+		modules[i].Title = newHeading
+		modules[i].Body = strings.TrimSpace(newBody)
+		found = true
+		break
+	}
+	if !found {
+		modules = append(modules, Module{Title: newHeading, Level: 2, Body: strings.TrimSpace(newBody), Enabled: true})
+	}
+	return Compose(modules)
+}
+
+// SectionBody returns one section's body from a composed document, or false
+// when no section carries that heading.
+func SectionBody(doc, heading string) (string, bool) {
+	key := strings.ToLower(strings.TrimSpace(heading))
+	for _, m := range Parse(doc) {
+		if strings.ToLower(strings.TrimSpace(m.Title)) == key {
+			return strings.TrimSpace(m.Body), true
+		}
+	}
+	return "", false
 }
 
 // SanitizeOutput cleans an AI answer into a Markdown document: it removes a

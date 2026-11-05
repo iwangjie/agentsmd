@@ -1,5 +1,8 @@
-// Package store reads and writes the files the app owns: the global AGENTS.md,
-// the modules it keeps switched off, and timestamped backups.
+// Package store reads and writes the files the app owns: a compiled AGENTS.md,
+// the source text it is compiled from, the state they share, and backups. A
+// global document keeps everything under the app's data directory; a project
+// document keeps what a team must review inside the repository and the rest on
+// this machine.
 package store
 
 import (
@@ -23,12 +26,16 @@ import (
 // read. Keeping the raw text in a file of its own is what lets the author
 // reopen the app and keep editing prose that the compiler has since rewritten.
 type Store struct {
-	// Path of the global AGENTS.md: the compiled document.
+	// Path of the compiled document.
 	Path string
-	// RawPath of the author's own text, beside it.
+	// RawPath of the author's own text.
 	RawPath string
-	// StateDir holds preferences, disabled modules and backups.
+	// StateDir holds preferences, rewrites and backups on this machine.
 	StateDir string
+	// ManifestPath is the decisions record a team commits, beside the two
+	// documents. It is empty for the global document, whose decisions are
+	// this machine's alone.
+	ManifestPath string
 
 	lockPath string
 }
@@ -58,19 +65,88 @@ func New(path, stateDir string) (*Store, error) {
 	if stateDir == "" {
 		stateDir = filepath.Join(home, "Library", "Application Support", "AgentsMD")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Join(stateDir, "backups"), 0o755); err != nil {
-		return nil, err
-	}
-	raw := filepath.Join(filepath.Dir(path), "AGENTS.raw.md")
-	return &Store{Path: path, RawPath: raw, StateDir: stateDir}, nil
+	return makeStore(&Store{
+		Path:     path,
+		RawPath:  filepath.Join(filepath.Dir(path), "AGENTS.raw.md"),
+		StateDir: stateDir,
+	})
 }
 
-// State is what the app remembers between launches: the modules the user
-// switched off, the transformations selected, the chosen model, and the
-// expectation last typed.
+// ProjectConfigDir is where a repository keeps what its team reviews.
+const ProjectConfigDir = ".agents/configs/agentsmd"
+
+// NewProject resolves a repository's layout: one document for agents, and a
+// source file plus a decisions record beside it that the team commits.
+func NewProject(root, stateDir string) (*Store, error) {
+	dir := filepath.Join(root, filepath.FromSlash(ProjectConfigDir))
+	return makeStore(&Store{
+		Path:         filepath.Join(root, ".agents", "AGENTS.md"),
+		RawPath:      filepath.Join(dir, "source.md"),
+		ManifestPath: filepath.Join(dir, "state.json"),
+		StateDir:     stateDir,
+	})
+}
+
+func makeStore(s *Store) (*Store, error) {
+	if s.StateDir == "" {
+		return nil, errors.New("状态目录为空")
+	}
+	dirs := []string{filepath.Dir(s.Path), filepath.Join(s.StateDir, "backups"), filepath.Join(s.StateDir, "cache")}
+	if s.ManifestPath != "" {
+		dirs = append(dirs, filepath.Dir(s.ManifestPath))
+	}
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+
+// Settings is what the app remembers regardless of which document is open: the
+// model, and the projects it worked in.
+type Settings struct {
+	Model  string   `json:"model"`
+	Recent []Recent `json:"recent"`
+}
+
+// Recent is one project the app can reopen.
+type Recent struct {
+	ID   string `json:"id"`
+	Root string `json:"root"`
+	Name string `json:"name"`
+}
+
+func (s *Store) settingsFile() string { return filepath.Join(s.StateDir, "settings.json") }
+
+// LoadSettings reads the app's own settings. A missing file is a fresh install.
+func (s *Store) LoadSettings() Settings {
+	var st Settings
+	data, err := os.ReadFile(s.settingsFile())
+	if err != nil {
+		return st
+	}
+	if json.Unmarshal(data, &st) != nil {
+		return Settings{}
+	}
+	return st
+}
+
+// SaveSettings writes the app's own settings.
+func (s *Store) SaveSettings(st Settings) error {
+	if st.Recent == nil {
+		st.Recent = []Recent{}
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(s.settingsFile(), append(data, '\n'))
+}
+
+// State is what this machine remembers between launches: the modules the user
+// switched off, the transformations selected, the chosen model, the
+// expectation last typed, and what it last published.
 type State struct {
 	Disabled []prompt.Module `json:"disabled"`
 	Options  prompt.Options  `json:"options"`
@@ -79,11 +155,14 @@ type State struct {
 	// Organized keeps each module's rewrite next to the hash it was made
 	// from, so a restart reuses it instead of spending model calls.
 	Organized []prompt.Module `json:"organized"`
+	// Published holds the hash of each section as this machine last wrote it.
+	// Comparing it with the file tells a teammate's edit from our own.
+	Published map[string]string `json:"published"`
 }
 
 func (s *Store) stateFile() string { return filepath.Join(s.StateDir, "state.json") }
 
-// LoadState reads the sidecar state. A missing or unreadable file yields the
+// LoadState reads this machine's state. A missing or unreadable file yields the
 // defaults, so a fresh install starts with every rewrite switched on; a file
 // that exists keeps exactly the choices it recorded.
 func (s *Store) LoadState() State {
@@ -98,7 +177,7 @@ func (s *Store) LoadState() State {
 	return st
 }
 
-// SaveState writes the sidecar state.
+// SaveState writes this machine's state.
 func (s *Store) SaveState(st State) error {
 	if st.Disabled == nil {
 		st.Disabled = []prompt.Module{}
@@ -108,6 +187,68 @@ func (s *Store) SaveState(st State) error {
 		return err
 	}
 	return writeAtomic(s.stateFile(), data)
+}
+
+// Section is one entry of the committed manifest: which module of the source it
+// stands for, the heading it publishes, and the two hashes that make a conflict
+// detectable without any machine's private state. PublishedHash is the hash of
+// the text this section had in the compiled document when the record was
+// written, so a committed file that no longer matches it was changed outside
+// the app.
+type Section struct {
+	ID            string `json:"id"`
+	Title         string `json:"title"`
+	SourceHash    string `json:"sourceHash"`
+	PublishedHash string `json:"publishedHash"`
+	Enabled       bool   `json:"enabled"`
+}
+
+// Manifest is the part of the app's state a team reviews: the transformations
+// it agreed on and the switch of every section. It travels with the source so
+// a fresh clone publishes without asking a model anything and sees no diff of
+// its own making.
+type Manifest struct {
+	Version  int            `json:"version"`
+	Options  prompt.Options `json:"options"`
+	Sections []Section      `json:"sections"`
+}
+
+// ReadManifest returns the committed manifest. A store without one, such as the
+// global document, reports false.
+func (s *Store) ReadManifest() (Manifest, bool, error) {
+	if s.ManifestPath == "" {
+		return Manifest{}, false, nil
+	}
+	data, err := os.ReadFile(s.ManifestPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return Manifest{Version: 1}, false, nil
+	}
+	if err != nil {
+		return Manifest{}, false, err
+	}
+	var m Manifest
+	if json.Unmarshal(data, &m) != nil {
+		return Manifest{Version: 1}, false, nil
+	}
+	if m.Version == 0 {
+		m.Version = 1
+	}
+	return m, true, nil
+}
+
+// WriteManifest records the team's decisions beside the source.
+func (s *Store) WriteManifest(m Manifest) error {
+	if s.ManifestPath == "" {
+		return nil
+	}
+	if m.Version == 0 {
+		m.Version = 1
+	}
+	data, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(s.ManifestPath, append(data, '\n'))
 }
 
 // ReadRaw returns the author's text. When the raw file does not exist yet, the
