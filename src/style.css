@@ -1811,6 +1811,102 @@ button {
   color: var(--text-3);
 }
 
+/* ---------- find in window ---------- */
+
+.findbar {
+  position: fixed;
+  top: 62px;
+  right: 16px;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 34px;
+  padding: 0 4px 0 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  box-shadow: var(--shadow);
+  font-family: var(--sans);
+  font-size: 12px;
+  color: var(--text);
+}
+.findbar[hidden] {
+  display: none;
+}
+.findbar:focus-within {
+  border-color: var(--border-strong);
+}
+.find-input {
+  width: 188px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.find-input::placeholder {
+  color: var(--text-3);
+}
+.find-count {
+  min-width: 44px;
+  padding-right: 4px;
+  text-align: right;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-3);
+}
+.findbar.miss .find-count {
+  color: var(--err);
+}
+.find-btn {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: default;
+}
+.find-btn:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+.find-btn svg {
+  width: 13px;
+  height: 13px;
+  display: block;
+}
+.find-case {
+  width: 28px;
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.2px;
+}
+.find-case.on {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+::highlight(find-match) {
+  background-color: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+::highlight(find-active) {
+  background-color: var(--accent);
+  color: #fff;
+}
+
+@media (prefers-color-scheme: dark) {
+  ::highlight(find-active) {
+    color: #17181c;
+  }
+}
+
 @media (max-width: 1040px) {
   .workspace {
     grid-template-columns: 178px minmax(0, 1fr);

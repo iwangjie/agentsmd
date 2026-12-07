@@ -2,6 +2,7 @@
 // splits it into modules and keeps the compiled document on the right current
 // on its own. Nothing about models, prompts or transforms belongs on this
 // screen: a file that is verbose and unstructured is the expected input.
+import { installFind } from "./find";
 import { Agents, events, type Module, type ScopeInfo, type Snapshot } from "./mygo";
 import { highlightMarkdown, renderMarkdown, renderMarked } from "./render";
 
@@ -1356,6 +1357,8 @@ window.addEventListener("beforeunload", () => {
     void Agents.setRaw(state.draft);
   }
 });
+
+installFind();
 
 let snap = await Agents.snapshot();
 if (!snap.gateway.reachable) {
